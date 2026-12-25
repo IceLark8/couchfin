@@ -1,0 +1,1507 @@
+//! Screens: connect, sign in, browse, details. The player lives in player.rs.
+use crate::api::{self, Api, Found, Item, Login, Page, QuickConnect, ServerInfo, User};
+use crate::config::Config;
+use crate::input::{In, Key};
+use crate::load::{Load, mark_dirty};
+use crate::osk::{Osk, OskEvent};
+use crate::player::{Out, Player, episode_row, minutes};
+use crate::ui::*;
+use anyhow::Result;
+use egui::{Color32, pos2, vec2};
+use serde_json::Value;
+
+const CARD: (f32, f32) = (416.0, 234.0);
+const POSTER: (f32, f32) = (220.0, 330.0);
+const GAP: f32 = 26.0;
+
+// ---- connect ----
+struct Connect {
+    found: Load<Vec<Found>>,
+    osk: Option<Osk>,
+    at: usize,
+    trying: Option<Load<(String, ServerInfo)>>,
+    error: Option<String>,
+}
+impl Connect {
+    fn new() -> Self {
+        Self { found: Load::start(api::discover), osk: None, at: 0, trying: None, error: None }
+    }
+}
+
+// ---- sign in ----
+#[derive(PartialEq)]
+enum Ask {
+    Name,
+    Password,
+}
+struct SignIn {
+    quick: Load<QuickConnect>,
+    wait: Option<Load<Login>>,
+    users: Load<Vec<User>>,
+    at: usize,
+    osk: Option<(Ask, Osk)>,
+    name: String,
+    login: Option<Load<Login>>,
+    error: Option<String>,
+}
+impl SignIn {
+    fn new(api: &Api) -> Self {
+        let (a, b) = (api.clone(), api.clone());
+        Self {
+            quick: Load::start(move || a.quick_start()),
+            wait: None,
+            users: Load::start(move || b.public_users()),
+            at: 0,
+            osk: None,
+            name: String::new(),
+            login: None,
+            error: None,
+        }
+    }
+}
+
+// ---- browse ----
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Tab {
+    Search,
+    Home,
+    Movies,
+    Shows,
+    Account,
+}
+const TABS: [(Tab, &str); 5] = [
+    (Tab::Search, "Search"),
+    (Tab::Home, "Home"),
+    (Tab::Movies, "Movies"),
+    (Tab::Shows, "Shows"),
+    (Tab::Account, "Account"),
+];
+const SORTS: [(&str, &str); 4] = [
+    ("SortName", "A to Z"),
+    ("DateCreated,SortName&sortOrder=Descending", "Recently added"),
+    ("PremiereDate,SortName&sortOrder=Descending", "Release date"),
+    ("CommunityRating,SortName&sortOrder=Descending", "Rating"),
+];
+struct Grid {
+    kind: &'static str,
+    items: Vec<Item>,
+    total: Option<usize>,
+    load: Option<Load<Page>>,
+    error: Option<String>,
+    sort: usize,
+    at: usize,
+}
+impl Grid {
+    fn new(kind: &'static str) -> Self {
+        Self { kind, items: vec![], total: None, load: None, error: None, sort: 0, at: 0 }
+    }
+    fn more(&mut self, api: &Api) {
+        if self.load.is_some() || self.error.is_some() || self.total.is_some_and(|t| self.items.len() >= t) {
+            return;
+        }
+        let (api, kind, sort, n) = (api.clone(), self.kind, SORTS[self.sort].0, self.items.len());
+        self.load = Some(Load::start(move || api.library(kind, sort, n)));
+    }
+    fn poll(&mut self) {
+        let Some(l) = &mut self.load else { return };
+        if !l.poll() {
+            return;
+        }
+        if let Some(e) = l.err() {
+            self.error = Some(e.into());
+        } else if let Some(p) = l.ok_mut() {
+            let got = std::mem::take(&mut p.items);
+            // An empty page means the count was off; stop asking.
+            self.total = Some(if got.is_empty() { self.items.len() } else { p.total_record_count });
+            self.items.extend(got);
+        }
+        self.load = None;
+    }
+}
+struct Search {
+    osk: Osk,
+    asked: String,
+    typed: f64,
+    load: Option<Load<Vec<Item>>>,
+    items: Vec<Item>,
+    in_results: bool,
+    at: usize,
+}
+struct Browse {
+    tab: Tab,
+    in_nav: bool,
+    rows: Load<Vec<(String, Vec<Item>)>>,
+    /// Refreshed rows replace the old ones without a loading screen.
+    fresh: Option<Load<Vec<(String, Vec<Item>)>>>,
+    row: usize,
+    cols: Vec<usize>,
+    movies: Grid,
+    shows: Grid,
+    search: Search,
+    account: usize,
+}
+
+// ---- details ----
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Zone {
+    Buttons,
+    Seasons,
+    Episodes,
+    Similar,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Act {
+    Play,
+    Restart,
+    List,
+    Watched,
+}
+struct Details {
+    item: Item,
+    full: Load<Item>,
+    similar: Load<Vec<Item>>,
+    next: Option<Load<Option<Item>>>,
+    seasons: Option<Load<Vec<Item>>>,
+    season: usize,
+    want_season: Option<String>,
+    episodes: Option<Load<Vec<Item>>>,
+    ep: usize,
+    want_ep: Option<String>,
+    zone: Zone,
+    btn: usize,
+    sim: usize,
+}
+impl Details {
+    fn new(api: &Api, item: Item) -> Self {
+        // An episode opens its series page, on that episode.
+        let id = if item.is_episode() { item.series_id.clone().unwrap_or(item.id.clone()) } else { item.id.clone() };
+        let series = item.is_series() || item.is_episode();
+        let (want_season, want_ep) =
+            if item.is_episode() { (item.season_id.clone(), Some(item.id.clone())) } else { (None, None) };
+        let item = if item.is_episode() {
+            Item {
+                id: id.clone(),
+                kind: "Series".into(),
+                name: item.series_name.clone().unwrap_or_default(),
+                backdrop_image_tags: vec![],
+                ..item
+            }
+        } else {
+            item
+        };
+        let mut d = Self {
+            full: load(api, &id, |a, id| a.item(id)),
+            similar: load(api, &id, |a, id| a.similar(id)),
+            next: None,
+            seasons: series.then(|| load(api, &id, |a, id| a.seasons(id))),
+            season: 0,
+            want_season,
+            episodes: None,
+            ep: 0,
+            zone: if want_ep.is_some() { Zone::Episodes } else { Zone::Buttons },
+            want_ep,
+            btn: 0,
+            sim: 0,
+            item,
+        };
+        d.load_next(api);
+        d
+    }
+    fn load_next(&mut self, api: &Api) {
+        if self.item.is_series() {
+            self.next = Some(load(api, &self.item.id, |a, id| a.next_for_series(id)));
+        }
+    }
+    fn load_episodes(&mut self, api: &Api) {
+        let Some(s) = self.seasons.as_ref().and_then(|s| s.ok()).and_then(|s| s.get(self.season)) else { return };
+        let (api, series, season) = (api.clone(), self.item.id.clone(), s.id.clone());
+        self.episodes = Some(Load::start(move || api.episodes(&series, &season)));
+    }
+    /// Watched marks and progress change while playing.
+    fn refresh(&mut self, api: &Api) {
+        self.full = load(api, &self.item.id, |a, id| a.item(id));
+        self.want_ep = self.episodes.as_ref().and_then(|e| e.ok()).and_then(|e| e.get(self.ep)).map(|e| e.id.clone());
+        self.load_next(api);
+        self.load_episodes(api);
+    }
+    fn acts(&self) -> Vec<(Act, Icon, String)> {
+        let i = &self.item;
+        let mut v = vec![];
+        if i.is_series() {
+            let label = match self.next.as_ref().and_then(|n| n.ok()) {
+                Some(Some(e)) => {
+                    let n = match (e.parent_index_number, e.index_number) {
+                        (Some(s), Some(n)) => format!(" S{s}:E{n}"),
+                        _ => String::new(),
+                    };
+                    format!("{}{n}", if e.position() > 0.0 { "Resume" } else { "Play" })
+                }
+                _ => "Play".into(),
+            };
+            v.push((Act::Play, Icon::Play, label));
+        } else if i.position() > 0.0 {
+            v.push((Act::Play, Icon::Play, "Resume".into()));
+            v.push((Act::Restart, Icon::Restart, "From the beginning".into()));
+        } else {
+            v.push((Act::Play, Icon::Play, "Play".into()));
+        }
+        let fav = i.user_data.is_favorite;
+        v.push((Act::List, if fav { Icon::Check } else { Icon::Plus }, "My List".into()));
+        let seen = i.user_data.played;
+        v.push((
+            Act::Watched,
+            if seen { Icon::Check } else { Icon::Eye },
+            if seen { "Watched" } else { "Mark watched" }.into(),
+        ));
+        v
+    }
+    fn zones(&self) -> Vec<Zone> {
+        let mut z = vec![Zone::Buttons];
+        if self.seasons.as_ref().and_then(|s| s.ok()).is_some_and(|s| s.len() > 1) {
+            z.push(Zone::Seasons);
+        }
+        if self.episodes.as_ref().and_then(|e| e.ok()).is_some_and(|e| !e.is_empty()) {
+            z.push(Zone::Episodes);
+        }
+        if self.similar.ok().is_some_and(|s| !s.is_empty()) {
+            z.push(Zone::Similar);
+        }
+        z
+    }
+}
+
+fn load<T: Send + 'static>(api: &Api, id: &str, f: impl FnOnce(&Api, &str) -> Result<T> + Send + 'static) -> Load<T> {
+    let (api, id) = (api.clone(), id.to_string());
+    Load::start(move || f(&api, &id))
+}
+
+enum Screen {
+    Connect(Connect),
+    SignIn(SignIn),
+    Main { browse: Box<Browse>, details: Vec<Details> },
+}
+enum Go {
+    Play(String, Option<f64>),
+    Open(Item),
+    Close,
+    /// Load the home rows again after a failure.
+    Reload,
+    SignOut,
+    Server,
+    Quit,
+}
+
+pub struct App {
+    cfg: Config,
+    api: Option<Api>,
+    screen: Screen,
+    pub player: Option<Player>,
+    after_stop: Option<Load<Value>>,
+    /// Fire-and-forget changes; failures are shown, not swallowed.
+    saving: Vec<Load<Value>>,
+    check: Option<Load<User>>,
+    first_try: Option<Load<(String, ServerInfo)>>,
+    toast: Option<(String, f64)>,
+    clock: f64,
+    asking_quit: bool,
+    new_server: bool,
+    pub quit: bool,
+}
+
+impl App {
+    pub fn new(cfg: Config, server: Option<String>) -> Self {
+        let mut a = Self {
+            cfg,
+            api: None,
+            screen: Screen::Connect(Connect::new()),
+            player: None,
+            after_stop: None,
+            saving: vec![],
+            check: None,
+            first_try: None,
+            toast: None,
+            clock: 0.0,
+            asking_quit: false,
+            new_server: true,
+            quit: false,
+        };
+        let asked = server.filter(|s| s.trim_end_matches('/') != a.cfg.server);
+        if asked.is_none() && !a.cfg.server.is_empty() && !a.cfg.token.is_empty() {
+            let mut api = Api::new(&a.cfg.server, &a.cfg.device_id);
+            api.token = a.cfg.token.clone();
+            api.user = a.cfg.user.clone();
+            let b = api.clone();
+            a.check = Some(Load::start(move || b.me()));
+            a.enter(api);
+        } else {
+            // On the server itself this skips the address question entirely.
+            let s = asked
+                .or_else(|| (!a.cfg.server.is_empty()).then(|| a.cfg.server.clone()))
+                .unwrap_or_else(|| "127.0.0.1:8096".into());
+            let id = a.cfg.device_id.clone();
+            a.first_try = Some(Load::start(move || Api::resolve(&s, &id)));
+        }
+        a
+    }
+    fn enter(&mut self, api: Api) {
+        let b = api.clone();
+        self.screen = Screen::Main {
+            browse: Box::new(Browse {
+                tab: Tab::Home,
+                in_nav: false,
+                rows: Load::start(move || b.home()),
+                fresh: None,
+                row: 0,
+                cols: vec![],
+                movies: Grid::new("Movie"),
+                shows: Grid::new("Series"),
+                search: Search {
+                    osk: Osk::new("", false),
+                    asked: String::new(),
+                    typed: 0.0,
+                    load: None,
+                    items: vec![],
+                    in_results: false,
+                    at: 0,
+                },
+                account: 0,
+            }),
+            details: vec![],
+        };
+        self.api = Some(api);
+        self.new_server = true;
+    }
+    fn to_sign_in(&mut self, base: &str) {
+        let api = Api::new(base, &self.cfg.device_id);
+        self.screen = Screen::SignIn(SignIn::new(&api));
+        self.api = Some(api);
+        self.new_server = true;
+    }
+    fn signed_in(&mut self, l: Login) {
+        let Some(mut api) = self.api.clone() else { return };
+        api.token = l.access_token.clone();
+        api.user = l.user.clone();
+        self.cfg.server = api.base.clone();
+        self.cfg.token = l.access_token;
+        self.cfg.user = l.user;
+        self.cfg.save();
+        self.enter(api);
+    }
+    fn say(&mut self, s: impl Into<String>) {
+        self.toast = Some((s.into(), self.clock + 4.0));
+        mark_dirty();
+    }
+    pub fn shutdown(&mut self) {
+        // Give the server a moment to store where the film was left.
+        if let Some(p) = self.player.take() {
+            self.finish(p);
+        }
+        for _ in 0..40 {
+            if self.after_stop.as_mut().is_none_or(|l| l.poll()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    fn finish(&mut self, mut p: Player) {
+        if let Out::Exit(l) = p.exit() {
+            self.after_stop = l;
+        }
+    }
+
+    // ---- update ----
+    pub fn update(&mut self, inputs: &[In], dt: f32) {
+        self.clock += dt as f64;
+        if self.toast.as_ref().is_some_and(|t| t.1 < self.clock) {
+            self.toast = None;
+            mark_dirty();
+        }
+        self.background();
+
+        if let Some(p) = &mut self.player {
+            if let Out::Exit(l) = p.update(inputs, dt, &mut self.cfg) {
+                self.after_stop = l;
+                self.player = None;
+                mark_dirty();
+                if self.after_stop.is_none() {
+                    self.refresh();
+                }
+            }
+            return;
+        }
+        for i in inputs {
+            if self.asking_quit {
+                match i {
+                    In::Key(Key::A, _) => self.quit = true,
+                    In::Key(Key::B, _) => self.asking_quit = false,
+                    _ => {}
+                }
+                continue;
+            }
+            let go = match &mut self.screen {
+                Screen::Connect(_) => self.connect_key(i),
+                Screen::SignIn(_) => self.sign_in_key(i),
+                Screen::Main { .. } => self.main_key(i),
+            };
+            if let Some(g) = go {
+                self.go(g);
+            }
+        }
+    }
+
+    fn go(&mut self, g: Go) {
+        match g {
+            Go::Play(id, at) => {
+                let Some(api) = self.api.clone() else { return };
+                match Player::new(api, &self.cfg, id, at) {
+                    Ok(p) => self.player = Some(p),
+                    Err(e) => self.say(format!("{e:#}")),
+                }
+            }
+            Go::Open(i) => {
+                if let (Screen::Main { details, .. }, Some(api)) = (&mut self.screen, &self.api) {
+                    details.push(Details::new(api, i));
+                }
+            }
+            Go::Close => {
+                if let Screen::Main { details, .. } = &mut self.screen {
+                    details.pop();
+                }
+            }
+            Go::Reload => {
+                if let (Screen::Main { browse, .. }, Some(api)) = (&mut self.screen, self.api.clone()) {
+                    browse.rows = Load::start(move || api.home());
+                }
+            }
+            Go::SignOut => {
+                if let Some(api) = self.api.clone() {
+                    let base = api.base.clone();
+                    self.saving.push(Load::start(move || api.logout()));
+                    self.cfg.token.clear();
+                    self.cfg.save();
+                    self.to_sign_in(&base);
+                }
+            }
+            Go::Server => self.screen = Screen::Connect(Connect::new()),
+            Go::Quit => self.asking_quit = true,
+        }
+    }
+    fn refresh(&mut self) {
+        let Some(api) = &self.api else { return };
+        if let Screen::Main { browse, details } = &mut self.screen {
+            let b = api.clone();
+            browse.fresh = Some(Load::start(move || b.home()));
+            for d in details {
+                d.refresh(api);
+            }
+        }
+    }
+
+    /// Collect everything that finished on other threads.
+    fn background(&mut self) {
+        if self.after_stop.as_mut().is_some_and(|l| l.poll()) {
+            self.after_stop = None;
+            self.refresh();
+        }
+        let mut failed = None;
+        self.saving.retain_mut(|l| {
+            let done = l.poll();
+            if let Some(e) = l.err() {
+                failed = Some(format!("Not saved: {e}"));
+            }
+            !done
+        });
+        if let Some(f) = failed {
+            self.say(f);
+        }
+        if self.check.as_mut().is_some_and(|c| c.poll()) {
+            let c = self.check.take().unwrap();
+            // Only a refused token means signing in again; a sleeping server does not.
+            if c.err().is_some_and(|e| e.contains("Not signed in")) {
+                let base = self.cfg.server.clone();
+                self.to_sign_in(&base);
+            }
+        }
+        if self.first_try.as_mut().is_some_and(|c| c.poll()) {
+            let c = self.first_try.take().unwrap();
+            if let (Some((base, _)), Screen::Connect(_)) = (c.ok(), &self.screen) {
+                let base = base.clone();
+                self.to_sign_in(&base);
+            }
+        }
+        let clock = self.clock;
+        match &mut self.screen {
+            Screen::Connect(c) => {
+                c.found.poll();
+                if c.trying.as_mut().is_some_and(|t| t.poll()) {
+                    let t = c.trying.take().unwrap();
+                    if let Some((base, _)) = t.ok() {
+                        let base = base.clone();
+                        self.to_sign_in(&base);
+                    } else {
+                        c.error = t.err().map(Into::into);
+                    }
+                }
+            }
+            Screen::SignIn(s) => {
+                s.users.poll();
+                let Some(api) = &self.api else { return };
+                if s.quick.poll()
+                    && let Some(q) = s.quick.ok() {
+                        #[cfg(feature = "testpad")]
+                        eprintln!("quick connect code {}", q.code);
+                        let (a, secret) = (api.clone(), q.secret.clone());
+                        s.wait = Some(Load::start(move || a.quick_wait(&secret)));
+                    }
+                let mut done = None;
+                if s.wait.as_mut().is_some_and(|w| w.poll()) {
+                    let w = s.wait.take().unwrap();
+                    match w.ok() {
+                        Some(l) => done = Some(l.clone()),
+                        None => {
+                            // Expired: get a new code.
+                            let a = api.clone();
+                            s.quick = Load::start(move || {
+                                std::thread::sleep(std::time::Duration::from_secs(2));
+                                a.quick_start()
+                            });
+                        }
+                    }
+                }
+                if s.login.as_mut().is_some_and(|w| w.poll()) {
+                    let w = s.login.take().unwrap();
+                    match w.ok() {
+                        Some(l) => done = Some(l.clone()),
+                        None => s.error = w.err().map(Into::into),
+                    }
+                }
+                if let Some(l) = done {
+                    self.signed_in(l);
+                }
+            }
+            Screen::Main { browse: b, details } => {
+                let Some(api) = &self.api else { return };
+                b.rows.poll();
+                if b.fresh.as_mut().is_some_and(|f| f.poll()) {
+                    let f = b.fresh.take().unwrap();
+                    if f.ok().is_some() {
+                        // Stay on the same row and title if they still exist.
+                        let old = b.rows.ok().and_then(|r| {
+                            let (t, items) = r.get(b.row)?;
+                            Some((t.clone(), items.get(*b.cols.get(b.row)?)?.id.clone()))
+                        });
+                        b.rows = f;
+                        let rows = b.rows.ok().unwrap();
+                        b.cols = vec![0; rows.len()];
+                        b.row = b.row.min(rows.len().saturating_sub(1));
+                        if let Some((t, id)) = old
+                            && let Some(r) = rows.iter().position(|r| r.0 == t) {
+                                b.row = r;
+                                b.cols[r] = rows[r].1.iter().position(|i| i.id == id).unwrap_or(0);
+                            }
+                    }
+                }
+                if let Some(r) = b.rows.ok() {
+                    b.cols.resize(r.len(), 0);
+                }
+                for g in [&mut b.movies, &mut b.shows] {
+                    g.poll();
+                }
+                match b.tab {
+                    Tab::Movies if b.movies.at + 40 > b.movies.items.len() => b.movies.more(api),
+                    Tab::Shows if b.shows.at + 40 > b.shows.items.len() => b.shows.more(api),
+                    _ => {}
+                }
+                let s = &mut b.search;
+                if s.load.as_mut().is_some_and(|l| l.poll()) {
+                    let mut l = s.load.take().unwrap();
+                    s.items = l.ok_mut().map(std::mem::take).unwrap_or_default();
+                    s.at = 0;
+                    s.in_results &= !s.items.is_empty();
+                }
+                let q = s.osk.text.trim().to_string();
+                if s.load.is_none() && q != s.asked && clock - s.typed > 0.25 {
+                    s.asked = q.clone();
+                    if q.is_empty() {
+                        s.items.clear();
+                        s.in_results = false;
+                    } else {
+                        s.load = Some(load(api, &q, |a, q| a.search(q)));
+                    }
+                    mark_dirty();
+                }
+                for d in details {
+                    if d.full.poll()
+                        && let Some(f) = d.full.ok() {
+                            d.item = f.clone();
+                        }
+                    d.similar.poll();
+                    if let Some(n) = &mut d.next {
+                        n.poll();
+                    }
+                    if d.seasons.as_mut().is_some_and(|s| s.poll()) {
+                        let list = d.seasons.as_ref().and_then(|s| s.ok()).map_or(&[][..], |v| v);
+                        d.season = match &d.want_season {
+                            Some(w) => list.iter().position(|s| s.id == *w),
+                            // Specials come first in the list, but are rarely wanted first.
+                            None => list.iter().position(|s| s.index_number != Some(0)),
+                        }
+                        .unwrap_or(0);
+                        d.load_episodes(api);
+                    }
+                    if d.episodes.as_mut().is_some_and(|e| e.poll()) {
+                        let list = d.episodes.as_ref().and_then(|e| e.ok()).map_or(&[][..], |v| v);
+                        d.ep = match d.want_ep.take() {
+                            Some(w) => list.iter().position(|e| e.id == w).unwrap_or(0),
+                            None => 0,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- input per screen ----
+    fn connect_key(&mut self, i: &In) -> Option<Go> {
+        let Screen::Connect(c) = &mut self.screen else { return None };
+        if c.trying.is_some() {
+            return None;
+        }
+        let id = self.cfg.device_id.clone();
+        if let Some(o) = &mut c.osk {
+            match o.input(i) {
+                OskEvent::Done => {
+                    let s = o.text.clone();
+                    c.error = None;
+                    c.trying = Some(Load::start(move || Api::resolve(&s, &id)));
+                }
+                OskEvent::Cancel => c.osk = None,
+                _ => {}
+            }
+            return None;
+        }
+        let found = c.found.ok().map_or(0, |f| f.len());
+        match i {
+            In::Key(Key::Up, _) => c.at = c.at.saturating_sub(1),
+            In::Key(Key::Down, _) => c.at = (c.at + 1).min(found + 1),
+            In::Key(Key::B, _) => return Some(Go::Quit),
+            In::Key(Key::A, _) => {
+                c.error = None;
+                if c.at < found {
+                    let s = c.found.ok()?[c.at].address.clone();
+                    c.trying = Some(Load::start(move || Api::resolve(&s, &id)));
+                } else if c.at == found {
+                    c.osk = Some(Osk::new(self.cfg.server.trim_start_matches("http://"), false));
+                } else {
+                    c.found = Load::start(api::discover);
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn sign_in_key(&mut self, i: &In) -> Option<Go> {
+        let Screen::SignIn(s) = &mut self.screen else { return None };
+        if s.login.is_some() {
+            return None;
+        }
+        if let Some((ask, o)) = &mut s.osk {
+            match o.input(i) {
+                OskEvent::Done if *ask == Ask::Name => {
+                    if !o.text.trim().is_empty() {
+                        s.name = o.text.trim().into();
+                        s.osk = Some((Ask::Password, Osk::new("", true)));
+                    }
+                }
+                OskEvent::Done => {
+                    let (api, n, p) = (self.api.clone()?, s.name.clone(), o.text.clone());
+                    s.error = None;
+                    s.login = Some(Load::start(move || api.login(&n, &p)));
+                }
+                OskEvent::Cancel => {
+                    s.osk = None;
+                    s.error = None;
+                }
+                _ => {}
+            }
+            return None;
+        }
+        let users = s.users.ok().map_or(0, |u| u.len());
+        match i {
+            In::Key(Key::Up, _) => s.at = s.at.saturating_sub(1),
+            In::Key(Key::Down, _) => s.at = (s.at + 1).min(users + 1),
+            In::Key(Key::B, _) => return Some(Go::Server),
+            In::Key(Key::A, _) => {
+                s.error = None;
+                if s.at < users {
+                    s.name = s.users.ok()?[s.at].name.clone();
+                    s.osk = Some((Ask::Password, Osk::new("", true)));
+                } else if s.at == users {
+                    s.osk = Some((Ask::Name, Osk::new("", false)));
+                } else {
+                    return Some(Go::Server);
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn main_key(&mut self, i: &In) -> Option<Go> {
+        let Screen::Main { browse, details } = &mut self.screen else { return None };
+        let api = self.api.as_ref()?;
+        // On a keyboard, plain X and Y stand in for the face buttons,
+        // except where letters are being typed.
+        let typing = details.is_empty() && browse.tab == Tab::Search && !browse.in_nav && !browse.search.in_results;
+        let mapped = match i {
+            In::Text(t) if !typing => match t.to_lowercase().as_str() {
+                "x" | "ч" => In::Key(Key::X, 0),
+                "y" | "н" => In::Key(Key::Y, 0),
+                _ => return None,
+            },
+            In::Erase if !typing => In::Key(Key::B, 0),
+            o => o.clone(),
+        };
+        if let Some(d) = details.last_mut() {
+            return details_key(d, &mapped, api, &mut self.saving);
+        }
+        browse_key(browse, &mapped, self.clock)
+    }
+
+    // ---- drawing ----
+    pub fn draw(&mut self, ui: &mut Ui) {
+        if std::mem::take(&mut self.new_server) {
+            ui.reset_images();
+            ui.api = self.api.clone();
+        }
+        if let Some(p) = &mut self.player {
+            p.draw(ui);
+        } else {
+            let api = self.api.clone();
+            match &mut self.screen {
+                Screen::Connect(c) => draw_connect(ui, c, self.first_try.is_some()),
+                Screen::SignIn(s) => draw_sign_in(ui, s, api.as_ref().map_or("", |a| &a.base)),
+                Screen::Main { browse, details } => {
+                    let Some(api) = api else { return };
+                    match details.last_mut() {
+                        Some(d) => draw_details(ui, d, &api),
+                        None => draw_browse(ui, browse, &api, &self.cfg),
+                    }
+                }
+            }
+        }
+        if self.asking_quit {
+            ui.fill(rect(0.0, 0.0, ui.w, ui.h), 0.0, Color32::from_black_alpha(190));
+            let c = pos2(ui.w / 2.0, ui.h / 2.0);
+            ui.fill(egui::Rect::from_center_size(c, vec2(720.0, 250.0)), 18.0, PANEL);
+            ui.text(c - vec2(0.0, 75.0), 0.5, "Exit Couchfin?", 44.0, Heavy, WHITE);
+            ui.button(c + vec2(-176.0, 20.0), None, "Exit", 1.0);
+            ui.text(c + vec2(110.0, 37.0), 0.5, "Press B to stay", 26.0, Regular, DIM);
+        }
+        if let Some((t, _)) = &self.toast {
+            let g = ui.layout(t, 26.0, Semi, WHITE, 1200.0, 2);
+            let r = egui::Rect::from_center_size(pos2(ui.w / 2.0, ui.h - 120.0), g.size() + vec2(56.0, 32.0));
+            ui.fill(r, 12.0, Color32::from_rgb(52, 52, 62));
+            ui.p.galley(r.min + vec2(28.0, 16.0), g, WHITE);
+        }
+    }
+}
+
+fn browse_key(b: &mut Browse, i: &In, clock: f64) -> Option<Go> {
+    let tab_at = TABS.iter().position(|t| t.0 == b.tab).unwrap();
+    let turn = |b: &mut Browse, by: i32| {
+        let n = (tab_at as i32 + by).clamp(0, TABS.len() as i32 - 1) as usize;
+        b.tab = TABS[n].0;
+    };
+    match i {
+        In::Key(Key::LB, _) => {
+            turn(b, -1);
+            return None;
+        }
+        In::Key(Key::RB, _) => {
+            turn(b, 1);
+            return None;
+        }
+        _ => {}
+    }
+    if b.in_nav {
+        match i {
+            In::Key(Key::Left, _) => turn(b, -1),
+            In::Key(Key::Right, _) => turn(b, 1),
+            In::Key(Key::Down | Key::A, _) => b.in_nav = false,
+            In::Key(Key::B, _) if b.tab != Tab::Home => b.tab = Tab::Home,
+            In::Key(Key::B, _) => return Some(Go::Quit),
+            _ => {}
+        }
+        return None;
+    }
+    match b.tab {
+        Tab::Home => {
+            let Some(rows) = b.rows.ok() else {
+                match i {
+                    In::Key(Key::A, _) if b.rows.err().is_some() => return Some(Go::Reload),
+                    In::Key(Key::Up | Key::B, _) => b.in_nav = true,
+                    _ => {}
+                }
+                return None;
+            };
+            let Some((title, items)) = rows.get(b.row) else {
+                b.in_nav = matches!(i, In::Key(Key::Up | Key::B, _));
+                return None;
+            };
+            let col = &mut b.cols[b.row];
+            let item = &items[(*col).min(items.len() - 1)];
+            match i {
+                In::Key(Key::Left, _) => *col = col.saturating_sub(1),
+                In::Key(Key::Right, _) => *col = (*col + 1).min(items.len() - 1),
+                In::Key(Key::Down, _) => b.row = (b.row + 1).min(rows.len() - 1),
+                // Holding up stops at the first row instead of jumping to the menu.
+                In::Key(Key::Up, n) if b.row == 0 => b.in_nav = *n == 0,
+                In::Key(Key::Up, _) => b.row -= 1,
+                In::Key(Key::B, _) if b.row > 0 || *col > 0 => {
+                    b.row = 0;
+                    b.cols[0] = 0;
+                }
+                In::Key(Key::B, _) => b.in_nav = true,
+                // These rows mean "carry on", so confirm starts playing.
+                In::Key(Key::A, _) if matches!(title.as_str(), "Continue Watching" | "Next Up") => {
+                    return Some(Go::Play(item.id.clone(), None));
+                }
+                In::Key(Key::A | Key::Y, _) => return Some(Go::Open(item.clone())),
+                _ => {}
+            }
+        }
+        Tab::Movies | Tab::Shows => {
+            let g = if b.tab == Tab::Movies { &mut b.movies } else { &mut b.shows };
+            let n = g.items.len();
+            match i {
+                In::Key(Key::X, _) => {
+                    let sort = (g.sort + 1) % SORTS.len();
+                    *g = Grid { sort, ..Grid::new(g.kind) };
+                }
+                In::Key(Key::A, _) if g.error.is_some() => g.error = None,
+                In::Key(Key::B, _) => {
+                    if g.at >= COLS {
+                        g.at = 0;
+                    } else {
+                        b.in_nav = true;
+                    }
+                }
+                In::Key(Key::Up, r) if g.at < COLS => b.in_nav = *r == 0,
+                In::Key(Key::A, _) => return g.items.get(g.at).cloned().map(Go::Open),
+                In::Key(k, _) => g.at = grid_move(g.at, n, COLS, *k),
+                _ => {}
+            }
+        }
+        Tab::Search => {
+            let s = &mut b.search;
+            if s.in_results {
+                match i {
+                    In::Key(Key::B, _) => s.in_results = false,
+                    In::Key(Key::Left, _) if s.at.is_multiple_of(FOUND_COLS) => s.in_results = false,
+                    In::Key(Key::Up, r) if s.at < FOUND_COLS => b.in_nav = *r == 0,
+                    In::Key(Key::A, _) => return s.items.get(s.at).cloned().map(Go::Open),
+                    In::Key(k, _) => s.at = grid_move(s.at, s.items.len(), FOUND_COLS, *k),
+                    _ => {}
+                }
+                return None;
+            }
+            match s.osk.input(i) {
+                OskEvent::Changed => s.typed = clock,
+                OskEvent::Leave(Key::Right) | OskEvent::Done if !s.items.is_empty() => s.in_results = true,
+                OskEvent::Leave(Key::Up) | OskEvent::Cancel => b.in_nav = true,
+                _ => {}
+            }
+        }
+        Tab::Account => match i {
+            In::Key(Key::Up, _) if b.account == 0 => b.in_nav = true,
+            In::Key(Key::Up, _) => b.account -= 1,
+            In::Key(Key::Down, _) => b.account = (b.account + 1).min(2),
+            In::Key(Key::B, _) => b.in_nav = true,
+            In::Key(Key::A, _) => return [Go::SignOut, Go::Server, Go::Quit].into_iter().nth(b.account),
+            _ => {}
+        },
+    }
+    None
+}
+
+const COLS: usize = 7;
+const FOUND_COLS: usize = 4;
+fn grid_move(at: usize, n: usize, cols: usize, k: Key) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    match k {
+        Key::Left if !at.is_multiple_of(cols) => at - 1,
+        Key::Right if at % cols + 1 < cols && at + 1 < n => at + 1,
+        Key::Up if at >= cols => at - cols,
+        // From a full row onto a shorter last row, land on its last title.
+        Key::Down if at / cols < (n - 1) / cols => (at + cols).min(n - 1),
+        _ => at,
+    }
+}
+
+fn details_key(d: &mut Details, i: &In, api: &Api, saving: &mut Vec<Load<Value>>) -> Option<Go> {
+    let In::Key(k, _) = i else { return None };
+    let zones = d.zones();
+    let z = zones.iter().position(|z| *z == d.zone).unwrap_or(0);
+    let n_seasons = d.seasons.as_ref().and_then(|s| s.ok()).map_or(0, |s| s.len());
+    match k {
+        Key::B => return Some(Go::Close),
+        Key::Up => d.zone = zones[z.saturating_sub(1)],
+        Key::Down => d.zone = zones[(z + 1).min(zones.len() - 1)],
+        Key::LB | Key::RB if n_seasons > 1 => {
+            let to = if *k == Key::LB { d.season.saturating_sub(1) } else { (d.season + 1).min(n_seasons - 1) };
+            set_season(d, to, api);
+        }
+        Key::X if d.zone == Zone::Episodes => {
+            // Toggle watched on the focused episode, shown at once.
+            let ep = d.ep;
+            let e = d.episodes.as_mut()?.ok_mut()?.get_mut(ep)?;
+            let on = !e.user_data.played;
+            e.user_data.played = on;
+            saving.push(load(api, &e.id, move |a, id| a.set_played(id, on)));
+        }
+        Key::Left | Key::Right => {
+            let step = |at: usize, n: usize| {
+                if *k == Key::Left { at.saturating_sub(1) } else { (at + 1).min(n.saturating_sub(1)) }
+            };
+            match zones[z] {
+                Zone::Buttons => d.btn = step(d.btn, d.acts().len()),
+                Zone::Seasons => set_season(d, step(d.season, n_seasons), api),
+                Zone::Episodes => d.ep = step(d.ep, d.episodes.as_ref()?.ok()?.len()),
+                Zone::Similar => d.sim = step(d.sim, d.similar.ok()?.len()),
+            }
+        }
+        Key::A => match zones[z] {
+            Zone::Buttons => {
+                let acts = d.acts();
+                match acts[d.btn.min(acts.len() - 1)].0 {
+                    Act::Play if d.item.is_series() => {
+                        let e = d.next.as_ref()?.ok()?.as_ref()?;
+                        return Some(Go::Play(e.id.clone(), None));
+                    }
+                    Act::Play => return Some(Go::Play(d.item.id.clone(), None)),
+                    Act::Restart => return Some(Go::Play(d.item.id.clone(), Some(0.0))),
+                    Act::List => {
+                        let on = !d.item.user_data.is_favorite;
+                        d.item.user_data.is_favorite = on;
+                        saving.push(load(api, &d.item.id, move |a, id| a.set_favorite(id, on)));
+                    }
+                    Act::Watched => {
+                        let on = !d.item.user_data.played;
+                        d.item.user_data.played = on;
+                        d.item.user_data.playback_position_ticks = 0;
+                        saving.push(load(api, &d.item.id, move |a, id| a.set_played(id, on)));
+                    }
+                }
+            }
+            Zone::Seasons => d.zone = Zone::Episodes,
+            Zone::Episodes => return Some(Go::Play(d.episodes.as_ref()?.ok()?.get(d.ep)?.id.clone(), None)),
+            Zone::Similar => return Some(Go::Open(d.similar.ok()?.get(d.sim)?.clone())),
+        },
+        _ => {}
+    }
+    None
+}
+fn set_season(d: &mut Details, to: usize, api: &Api) {
+    if to != d.season {
+        d.season = to;
+        d.ep = 0;
+        d.want_ep = None;
+        d.load_episodes(api);
+    }
+}
+
+// ---------------------------------------------------------------- drawing
+
+fn wordmark(ui: &Ui, at: egui::Pos2, size: f32) {
+    let w = ui.text(at, 0.0, "couch", size, Heavy, WHITE);
+    ui.text(at + vec2(w, 0.0), 0.0, "fin", size, Heavy, ACCENT);
+}
+fn list_row(ui: &mut Ui, k: &str, i: usize, at: usize, x: f32, y: f32, w: f32, main: &str, sub: &str) {
+    let t = ui.ease((k, i), (i == at) as u8 as f32, 22.0);
+    let r = rect(x, y, w, 82.0);
+    ui.fill(r.expand(t * 3.0), 12.0, Color32::from_white_alpha(24).lerp_to_gamma(WHITE, t));
+    ui.text_max(pos2(x + 30.0, y + 23.0), 0.0, main, 29.0, Semi, WHITE.lerp_to_gamma(BG, t), w * 0.6);
+    ui.text_max(pos2(r.right() - 30.0, y + 27.0), 1.0, sub, 22.0, Regular, DIM.lerp_to_gamma(PANEL, t), w * 0.36);
+}
+
+fn draw_connect(ui: &mut Ui, c: &Connect, first: bool) {
+    ui.fill(rect(0.0, 0.0, ui.w, ui.h), 0.0, BG);
+    wordmark(ui, pos2(MARGIN, 60.0), 40.0);
+    if first {
+        ui.spinner(pos2(ui.w / 2.0, ui.h / 2.0), 34.0);
+        return;
+    }
+    let x = ui.w / 2.0 - 520.0;
+    if let Some(o) = &c.osk {
+        ui.text(pos2(x, 220.0), 0.0, "Server address", 50.0, Heavy, WHITE);
+        ui.text(pos2(x, 290.0), 0.0, "The same address you open Jellyfin with in a browser", 26.0, Regular, DIM);
+        o.draw(ui, x, 350.0, 1040.0, true, "192.168.1.20:8096");
+    } else {
+        ui.text(pos2(x, 220.0), 0.0, "Choose your Jellyfin server", 50.0, Heavy, WHITE);
+        let found = c.found.ok().cloned().unwrap_or_default();
+        let sub = if c.found.pending() {
+            "Looking on your network…"
+        } else if found.is_empty() {
+            "None found on this network. Enter the address instead."
+        } else {
+            "Found on your network"
+        };
+        ui.text(pos2(x, 290.0), 0.0, sub, 26.0, Regular, DIM);
+        let mut rows: Vec<(String, String)> = found.iter().map(|f| (f.name.clone(), f.address.clone())).collect();
+        rows.push(("Enter an address".into(), String::new()));
+        rows.push(("Search again".into(), String::new()));
+        for (i, (a, b)) in rows.iter().enumerate() {
+            list_row(ui, "srv", i, c.at, x, 360.0 + i as f32 * 98.0, 1040.0, a, b);
+        }
+    }
+    if c.trying.is_some() {
+        ui.spinner(pos2(x + 1010.0, 250.0), 24.0);
+    }
+    if let Some(e) = &c.error {
+        ui.para(pos2(x, 850.0), e, 26.0, Semi, ACCENT, 1040.0, 2);
+    }
+    if c.osk.is_some() {
+        ui.hints(&[(Glyph::Start, "Connect"), (Glyph::X, "Delete"), (Glyph::B, "Back")]);
+    } else {
+        ui.hints(&[(Glyph::A, "Choose"), (Glyph::B, "Exit")]);
+    }
+}
+
+fn draw_sign_in(ui: &mut Ui, s: &SignIn, base: &str) {
+    ui.fill(rect(0.0, 0.0, ui.w, ui.h), 0.0, BG);
+    wordmark(ui, pos2(MARGIN, 60.0), 40.0);
+    if let Some((ask, o)) = &s.osk {
+        let x = ui.w / 2.0 - 520.0;
+        let (t, p) = match ask {
+            Ask::Name => ("What's your user name?".to_string(), "User name"),
+            Ask::Password => (format!("Password for {}", s.name), "Leave empty if there is none"),
+        };
+        ui.text_max(pos2(x, 220.0), 0.0, &t, 50.0, Heavy, WHITE, 1040.0);
+        o.draw(ui, x, 330.0, 1040.0, true, p);
+        if s.login.is_some() {
+            ui.spinner(pos2(x + 1010.0, 250.0), 24.0);
+        }
+        if let Some(e) = &s.error {
+            ui.para(pos2(x, 350.0 + Osk::HEIGHT + 14.0), e, 26.0, Semi, ACCENT, 1040.0, 2);
+        }
+        let done = if *ask == Ask::Name { "Next" } else { "Sign in" };
+        ui.hints(&[(Glyph::Start, done), (Glyph::X, "Delete"), (Glyph::B, "Back")]);
+        return;
+    }
+    let mid = ui.w / 2.0;
+    ui.text(pos2(MARGIN, 220.0), 0.0, "Sign in", 60.0, Heavy, WHITE);
+    ui.text_max(pos2(MARGIN, 300.0), 0.0, base, 26.0, Regular, FAINT, mid - 200.0);
+    let users = s.users.ok().cloned().unwrap_or_default();
+    let mut rows: Vec<String> = users.iter().map(|u| u.name.clone()).collect();
+    rows.push("Type user name and password".into());
+    rows.push("Use another server".into());
+    // Long user lists scroll with the selection.
+    let first = s.at.saturating_sub(4);
+    for (i, r) in rows.iter().enumerate().skip(first).take(6) {
+        list_row(ui, "usr", i, s.at, MARGIN, 380.0 + (i - first) as f32 * 98.0, mid - MARGIN - 90.0, r, "");
+    }
+    let card = rect(mid + 30.0, 220.0, ui.w - MARGIN - mid - 30.0, 560.0);
+    ui.fill(card, 20.0, PANEL);
+    let x = card.left() + 56.0;
+    ui.text(pos2(x, card.top() + 50.0), 0.0, "Or use your phone", 38.0, Heavy, WHITE);
+    match (s.quick.ok(), s.quick.err()) {
+        (Some(q), _) => {
+            ui.para(
+                pos2(x, card.top() + 116.0),
+                "Where you're already signed in to Jellyfin, open your profile, choose Quick Connect and enter this code.",
+                26.0,
+                Regular,
+                DIM,
+                card.width() - 112.0,
+                4,
+            );
+            let mut dx = x;
+            for ch in q.code.chars() {
+                ui.fill(rect(dx, card.top() + 290.0, 96.0, 130.0), 12.0, Color32::from_white_alpha(22));
+                ui.text(pos2(dx + 48.0, card.top() + 312.0), 0.5, &ch.to_string(), 72.0, Heavy, WHITE);
+                dx += 110.0;
+            }
+            ui.text(pos2(x, card.top() + 468.0), 0.0, "You'll be signed in here automatically.", 24.0, Regular, FAINT);
+        }
+        (_, Some(e)) => _ = ui.para(pos2(x, card.top() + 120.0), e, 26.0, Regular, DIM, card.width() - 112.0, 3),
+        _ => ui.spinner(pos2(x + 24.0, card.top() + 160.0), 22.0),
+    }
+    ui.hints(&[(Glyph::A, "Choose"), (Glyph::B, "Back")]);
+}
+
+fn meta_line(ui: &Ui, i: &Item, at: egui::Pos2) {
+    let mut x = at.x;
+    let mut put = |s: String, c: Color32| {
+        x += ui.text(pos2(x, at.y), 0.0, &s, 26.0, Semi, c) + 24.0;
+    };
+    if let Some(r) = i.community_rating {
+        put(format!("★ {r:.1}"), Color32::from_rgb(245, 200, 90));
+    }
+    if let Some(y) = i.production_year {
+        put(y.to_string(), WHITE);
+    }
+    if i.is_series() {
+        if let Some(n) = i.child_count.filter(|n| *n > 0) {
+            put(format!("{n} season{}", if n == 1 { "" } else { "s" }), WHITE);
+        }
+    } else if i.duration() > 59.0 {
+        put(minutes(i.duration()), WHITE);
+    }
+    if let Some(r) = i.official_rating.as_ref().filter(|r| !r.is_empty()) {
+        let g = ui.layout(r, 21.0, Semi, DIM, 200.0, 1);
+        let b = rect(x, at.y, g.size().x + 20.0, 32.0);
+        ui.p.rect_stroke(b, 5.0, egui::Stroke::new(2.0, FAINT), egui::StrokeKind::Inside);
+        ui.p.galley(pos2(x + 10.0, at.y + 4.0), g, DIM);
+        x = b.right() + 24.0;
+    }
+    if !i.genres.is_empty() {
+        let g = i.genres.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+        ui.text_max(pos2(x, at.y), 0.0, &g, 26.0, Regular, DIM, 500.0);
+    }
+}
+
+/// Big title, facts and synopsis for the focused item.
+fn hero(ui: &mut Ui, api: &Api, i: &Item, y: f32) {
+    let w = 860.0;
+    let logo = api.logo(i, 800);
+    let mut ty = y + 120.0;
+    if !ui.logo(pos2(MARGIN, y + 130.0), vec2(620.0, 150.0), logo.as_deref()) {
+        let g = ui.layout(i.headline(), 66.0, Heavy, WHITE, w, 1);
+        ui.p.galley(pos2(MARGIN, y + 120.0 - g.size().y), g, WHITE);
+    }
+    ty += 28.0;
+    if i.is_episode() {
+        ui.text_max(pos2(MARGIN, ty), 0.0, &i.episode_label(), 30.0, Semi, WHITE, w);
+        ty += 48.0;
+    }
+    meta_line(ui, i, pos2(MARGIN, ty));
+    ui.para(pos2(MARGIN, ty + 50.0), i.overview.as_deref().unwrap_or(""), 26.0, Regular, DIM, w, 3);
+}
+
+fn draw_nav(ui: &mut Ui, b: &Browse, cfg: &Config) {
+    wordmark(ui, pos2(MARGIN, 46.0), 34.0);
+    let mut widths = vec![];
+    for (t, s) in TABS {
+        let extra = if t == Tab::Search { 34.0 } else { 0.0 };
+        widths.push(ui.layout(s, 26.0, Semi, WHITE, 300.0, 1).size().x + 48.0 + extra);
+    }
+    let mut x = ui.w / 2.0 - (widths.iter().sum::<f32>() + 4.0 * 10.0) / 2.0;
+    for ((t, s), w) in TABS.into_iter().zip(widths) {
+        let sel = ui.ease(("nav", s), (t == b.tab) as u8 as f32, 18.0);
+        let foc = ui.ease(("navf", s), (t == b.tab && b.in_nav) as u8 as f32, 18.0);
+        let r = rect(x, 38.0, w, 54.0);
+        let base = Color32::from_white_alpha((sel * 46.0) as u8);
+        ui.fill(r, 27.0, base.lerp_to_gamma(WHITE, foc));
+        let fg = DIM.lerp_to_gamma(WHITE, sel).lerp_to_gamma(BG, foc);
+        let mut tx = x + 24.0;
+        if t == Tab::Search {
+            ui.icon(Icon::Search, pos2(tx + 10.0, 65.0), 26.0, fg);
+            tx += 34.0;
+        }
+        ui.text(pos2(tx, 49.0), 0.0, s, 26.0, Semi, fg);
+        x += w + 10.0;
+    }
+    ui.icon(Icon::User, pos2(ui.w - MARGIN - 14.0, 64.0), 32.0, DIM);
+    ui.text_max(pos2(ui.w - MARGIN - 42.0, 50.0), 1.0, &cfg.user.name, 24.0, Semi, DIM, 260.0);
+}
+
+fn message(ui: &mut Ui, head: &str, sub: &str) {
+    let c = pos2(ui.w / 2.0, ui.h / 2.0 - 60.0);
+    ui.text(c, 0.5, head, 42.0, Heavy, WHITE);
+    ui.text(c + vec2(0.0, 66.0), 0.5, sub, 26.0, Regular, DIM);
+}
+
+fn draw_browse(ui: &mut Ui, b: &mut Browse, api: &Api, cfg: &Config) {
+    match b.tab {
+        Tab::Home => draw_home(ui, b, api),
+        Tab::Movies | Tab::Shows => {
+            let active = !b.in_nav;
+            let g = if b.tab == Tab::Movies { &mut b.movies } else { &mut b.shows };
+            draw_grid(ui, g, api, active);
+        }
+        Tab::Search => draw_search(ui, b, api),
+        Tab::Account => {
+            ui.backdrop(None, 0.0);
+            let x = ui.w / 2.0 - 420.0;
+            ui.text_max(pos2(x, 220.0), 0.0, &cfg.user.name, 56.0, Heavy, WHITE, 840.0);
+            ui.text_max(pos2(x, 296.0), 0.0, &api.base, 26.0, Regular, DIM, 840.0);
+            let at = if b.in_nav { usize::MAX } else { b.account };
+            for (i, s) in ["Sign out", "Use another server", "Exit Couchfin"].into_iter().enumerate() {
+                list_row(ui, "acc", i, at, x, 380.0 + i as f32 * 98.0, 840.0, s, "");
+            }
+            let v = format!("Couchfin {}", env!("CARGO_PKG_VERSION"));
+            ui.text(pos2(x, 700.0), 0.0, &v, 22.0, Regular, FAINT);
+        }
+    }
+    draw_nav(ui, b, cfg);
+}
+
+fn draw_home(ui: &mut Ui, b: &mut Browse, api: &Api) {
+    let Some(rows) = b.rows.ok() else {
+        ui.backdrop(None, 0.0);
+        if let Some(e) = b.rows.err() {
+            message(ui, "Can't load your library", e);
+            ui.hints(&[(Glyph::A, "Try again")]);
+        } else {
+            ui.spinner(pos2(ui.w / 2.0, ui.h / 2.0), 36.0);
+        }
+        return;
+    };
+    if rows.is_empty() {
+        ui.backdrop(None, 0.0);
+        message(ui, "Nothing here yet", "Movies and shows you add to Jellyfin will appear here.");
+        return;
+    }
+    let row = b.row.min(rows.len() - 1);
+    let focus = &rows[row].1[b.cols[row].min(rows[row].1.len() - 1)];
+    ui.backdrop(api.backdrop(focus, ui.px(1400.0)), 1.0);
+    hero(ui, api, focus, 170.0);
+
+    let scroll = ui.ease("home-row", row as f32, 13.0);
+    let (top, pitch) = (622.0, CARD.1 + 104.0);
+    // Rows above the focused one slip away under the title block.
+    for (r, (title, items)) in rows.iter().enumerate() {
+        let y = top + (r as f32 - scroll) * pitch;
+        if y > ui.h || y < top - pitch {
+            continue;
+        }
+        let a = ((y - (top - pitch * 0.55)) / (pitch * 0.5)).clamp(0.0, 1.0);
+        let active = r == row && !b.in_nav;
+        let col = b.cols[r].min(items.len() - 1);
+        ui.with_alpha(a, |ui| {
+            ui.text(pos2(MARGIN, y), 0.0, title, 30.0, Heavy, if r == row { WHITE } else { DIM });
+            draw_cards(ui, api, items, ("home", title.as_str()), col, active, y + 54.0);
+        });
+    }
+}
+
+/// A row of 16:9 cards that scrolls so the focused one stays at the left edge.
+fn draw_cards(ui: &mut Ui, api: &Api, items: &[Item], k: (&str, &str), at: usize, active: bool, y: f32) {
+    let step = CARD.0 + GAP;
+    let max = (items.len() as f32 * step - GAP - (ui.w - MARGIN * 2.0)).max(0.0);
+    let scroll = ui.ease(("cards", k), (at as f32 * step).min(max), 13.0);
+    for (i, it) in items.iter().enumerate() {
+        let r = rect(MARGIN + i as f32 * step - scroll, y, CARD.0, CARD.1);
+        if r.right() < -20.0 || r.left() > ui.w + 20.0 {
+            continue;
+        }
+        let t = ui.ease(("card", k, i), (active && i == at) as u8 as f32, 18.0);
+        let r = r.expand(t * 4.0);
+        let art = api.wide(it, ui.px(CARD.0));
+        ui.image(r, art.as_deref(), 10.0, 1.0);
+        // Thumbs carry the title in the picture; stills and backdrops do not.
+        if it.is_episode() || !it.image_tags.contains_key("Thumb") {
+            let g = rect(r.left(), r.bottom() - 110.0, r.width(), 110.0);
+            ui.clip(g, |ui| {
+                ui.fill(r, 10.0, Color32::from_black_alpha(60));
+            });
+            ui.grad_v(g.shrink2(vec2(1.0, 0.0)).translate(vec2(0.0, -8.0)), Color32::TRANSPARENT, Color32::from_black_alpha(170));
+            let up = if it.progress() > 0.0 { 14.0 } else { 0.0 };
+            let (x, w) = (r.left() + 18.0, r.width() - 36.0);
+            if it.is_episode() {
+                ui.text_max(pos2(x, r.bottom() - 72.0 - up), 0.0, it.headline(), 25.0, Semi, WHITE, w);
+                ui.text_max(pos2(x, r.bottom() - 40.0 - up), 0.0, &it.episode_label(), 20.0, Regular, DIM, w);
+            } else {
+                ui.text_max(pos2(x, r.bottom() - 46.0 - up), 0.0, &it.name, 25.0, Semi, WHITE, w);
+            }
+        }
+        if it.progress() > 0.0 {
+            ui.bar(rect(r.left() + 16.0, r.bottom() - 18.0, r.width() - 32.0, 6.0), it.progress());
+        }
+        ui.ring(r, 10.0, t);
+    }
+}
+
+fn poster_card(ui: &mut Ui, api: &Api, it: &Item, r: egui::Rect, t: f32) {
+    let r = r.expand(t * 4.0);
+    // Episodes only have wide stills, so search shows them cropped.
+    let url = api.poster(it, ui.px(r.width()));
+    let there = ui.image(r, url.as_deref(), 10.0, 1.0);
+    if !there && url.is_none() {
+        ui.para(r.min + vec2(18.0, 24.0), &it.name, 26.0, Semi, DIM, r.width() - 36.0, 5);
+    }
+    if it.user_data.played {
+        let c = pos2(r.right() - 26.0, r.top() + 26.0);
+        ui.p.circle_filled(c, 17.0, Color32::from_black_alpha(190));
+        ui.icon(Icon::Check, c, 19.0, WHITE);
+    } else if it.progress() > 0.0 {
+        ui.bar(rect(r.left() + 14.0, r.bottom() - 18.0, r.width() - 28.0, 6.0), it.progress());
+    }
+    ui.ring(r, 10.0, t);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_posters(ui: &mut Ui, api: &Api, k: &str, items: &[Item], at: usize, active: bool, x: f32, top: f32, w: f32, cols: usize) {
+    let cw = ((w - GAP * (cols as f32 - 1.0)) / cols as f32).min(POSTER.0 * 1.2);
+    let ch = cw * 1.5;
+    let gap = (w - cw * cols as f32) / (cols as f32 - 1.0);
+    let pitch = ch + 74.0;
+    let last = items.len().saturating_sub(1) / cols;
+    let fit = (ui.h - top - 60.0) / pitch;
+    let max = ((last + 1) as f32 - fit).max(0.0) * pitch;
+    let scroll = ui.ease(("grid", k), ((at / cols) as f32 * pitch).min(max), 13.0);
+    let view = egui::Rect::from_min_max(pos2(x - 14.0, top - 14.0), pos2(x + w + 14.0, ui.h));
+    ui.clip(view, |ui| {
+        for (i, it) in items.iter().enumerate() {
+            let y = top + (i / cols) as f32 * pitch - scroll;
+            if y > ui.h || y + pitch < top {
+                continue;
+            }
+            let r = rect(x + (i % cols) as f32 * (cw + gap), y, cw, ch);
+            let t = ui.ease(("poster", k, i), (active && i == at) as u8 as f32, 18.0);
+            poster_card(ui, api, it, r, t);
+            let c = DIM.lerp_to_gamma(WHITE, t);
+            ui.text_max(pos2(r.left(), r.bottom() + 16.0), 0.0, it.headline(), 23.0, Semi, c, cw);
+        }
+    });
+}
+
+fn draw_grid(ui: &mut Ui, g: &mut Grid, api: &Api, active: bool) {
+    ui.backdrop(None, 0.0);
+    let head = if g.kind == "Movie" { "Movies" } else { "Shows" };
+    let w = ui.text(pos2(MARGIN, 132.0), 0.0, head, 46.0, Heavy, WHITE);
+    if let Some(t) = g.total {
+        ui.text(pos2(MARGIN + w + 20.0, 152.0), 0.0, &t.to_string(), 26.0, Regular, FAINT);
+    }
+    ui.text(pos2(ui.w - MARGIN, 148.0), 1.0, &format!("Sorted by: {}", SORTS[g.sort].1), 25.0, Regular, DIM);
+    if g.items.is_empty() {
+        match (&g.error, g.total) {
+            (Some(e), _) => {
+                message(ui, "Can't load this library", e);
+                ui.hints(&[(Glyph::A, "Try again")]);
+            }
+            (_, Some(_)) => message(ui, "Nothing here yet", "Titles you add to Jellyfin will appear here."),
+            _ => ui.spinner(pos2(ui.w / 2.0, ui.h / 2.0), 36.0),
+        }
+        return;
+    }
+    let w = ui.w - MARGIN * 2.0;
+    draw_posters(ui, api, g.kind, &g.items, g.at, active, MARGIN, 220.0, w, COLS);
+    ui.grad_v(rect(0.0, ui.h - 110.0, ui.w, 110.0), Color32::TRANSPARENT, BG);
+    ui.hints(&[(Glyph::A, "Open"), (Glyph::X, "Change sorting"), (Glyph::Shoulders, "Switch tab")]);
+}
+
+fn draw_search(ui: &mut Ui, b: &mut Browse, api: &Api) {
+    ui.backdrop(None, 0.0);
+    let s = &b.search;
+    let kw = 680.0;
+    s.osk.draw(ui, MARGIN, 190.0, kw, !b.in_nav && !s.in_results, "Movies, shows, episodes");
+    let x = MARGIN + kw + 70.0;
+    let w = ui.w - MARGIN - x;
+    if s.items.is_empty() {
+        let m = if s.asked.is_empty() {
+            "Start typing to search your library"
+        } else if s.load.is_some() {
+            "Searching…"
+        } else {
+            "No titles match that"
+        };
+        ui.text(pos2(x + w / 2.0, 420.0), 0.5, m, 28.0, Regular, FAINT);
+    } else {
+        draw_posters(ui, api, "found", &s.items, s.at, s.in_results && !b.in_nav, x, 190.0, w, FOUND_COLS);
+        ui.grad_v(rect(x - 20.0, ui.h - 110.0, ui.w - x + 20.0, 110.0), Color32::TRANSPARENT, BG);
+    }
+    if s.in_results {
+        ui.hints(&[(Glyph::A, "Open"), (Glyph::B, "Keyboard")]);
+    } else {
+        ui.hints(&[(Glyph::X, "Delete"), (Glyph::Y, "Space"), (Glyph::Start, "Results")]);
+    }
+}
+
+fn draw_details(ui: &mut Ui, d: &mut Details, api: &Api) {
+    let i = d.item.clone();
+    let zones = d.zones();
+    let zone = if zones.contains(&d.zone) { d.zone } else { Zone::Buttons };
+    let series = i.is_series();
+    // Section positions on one tall page; the page scrolls to the focused one.
+    let y_buttons = 560.0;
+    let y_seasons = 690.0;
+    let y_eps = if zones.contains(&Zone::Seasons) { 778.0 } else { 700.0 };
+    let y_sim = if series { y_eps + 480.0 } else { 800.0 };
+    let want = match zone {
+        Zone::Buttons => 0.0,
+        Zone::Seasons | Zone::Episodes => y_seasons - 330.0,
+        Zone::Similar => y_sim - 560.0,
+    };
+    let off = ui.ease(("page", i.id.as_str()), want, 11.0);
+    ui.backdrop(api.backdrop(&i, ui.px(1400.0)), 1.0 - (off / 700.0).clamp(0.0, 0.75));
+    hero(ui, api, &i, 180.0 - off);
+    let y = |v: f32| v - off;
+
+    if !i.people.is_empty() && !series {
+        let names: Vec<_> = i.people.iter().filter(|p| p.kind == "Actor").take(4).map(|p| p.name.as_str()).collect();
+        if !names.is_empty() {
+            ui.text_max(pos2(MARGIN, y(500.0)), 0.0, &format!("Starring {}", names.join(", ")), 23.0, Regular, FAINT, 860.0);
+        }
+    }
+    let mut x = MARGIN;
+    let acts = d.acts();
+    for (n, (_, icon, label)) in acts.iter().enumerate() {
+        let on = zone == Zone::Buttons && n == d.btn.min(acts.len() - 1);
+        let t = ui.ease(("act", n), on as u8 as f32, 20.0);
+        x += ui.button(pos2(x, y(y_buttons)), Some(*icon), label, t) + 18.0;
+    }
+    if !series && i.progress() > 0.0 {
+        ui.bar(rect(MARGIN, y(y_buttons + 92.0), 420.0, 6.0), i.progress());
+        let left = format!("{} left", minutes(i.duration() - i.position()));
+        ui.text(pos2(MARGIN + 440.0, y(y_buttons + 81.0)), 0.0, &left, 22.0, Regular, DIM);
+    }
+    if zones.contains(&Zone::Seasons) {
+        let list = d.seasons.as_ref().and_then(|s| s.ok()).cloned().unwrap_or_default();
+        let widths: Vec<f32> = list.iter().map(|s| ui.layout(&s.name, 27.0, Semi, WHITE, 400.0, 1).size().x + 44.0).collect();
+        let before: f32 = widths[..d.season].iter().map(|w| w + 10.0).sum();
+        let shift = ui.ease("season-scroll", (before + widths[d.season] - (ui.w - MARGIN * 2.0)).max(0.0), 13.0);
+        let mut x = MARGIN - shift;
+        for (n, s) in list.iter().enumerate() {
+            let sel = n == d.season;
+            let f = ui.ease(("seas", n), (sel && zone == Zone::Seasons) as u8 as f32, 20.0);
+            let r = rect(x, y(y_seasons), widths[n], 56.0);
+            ui.fill(r, 28.0, Color32::from_white_alpha(if sel { 46 } else { 0 }).lerp_to_gamma(WHITE, f));
+            let fg = if sel { WHITE } else { DIM }.lerp_to_gamma(BG, f);
+            ui.text(pos2(x + 22.0, y(y_seasons) + 12.0), 0.0, &s.name, 27.0, Semi, fg);
+            x += widths[n] + 10.0;
+        }
+    }
+    if series {
+        match d.episodes.as_ref().map(|e| (e.ok(), e.err())) {
+            Some((Some(list), _)) if !list.is_empty() => {
+                episode_row(ui, api, list, d.ep, zone == Zone::Episodes, y(y_eps), None);
+            }
+            Some((_, Some(e))) => _ = ui.text(pos2(MARGIN, y(y_eps)), 0.0, e, 26.0, Regular, DIM),
+            Some((Some(_), _)) => _ = ui.text(pos2(MARGIN, y(y_eps)), 0.0, "No episodes yet", 26.0, Regular, DIM),
+            _ => ui.spinner(pos2(MARGIN + 30.0, y(y_eps) + 80.0), 24.0),
+        }
+    }
+    if let Some(sim) = d.similar.ok().filter(|s| !s.is_empty()) {
+        ui.text(pos2(MARGIN, y(y_sim)), 0.0, "More Like This", 30.0, Heavy, if zone == Zone::Similar { WHITE } else { DIM });
+        draw_cards(ui, api, sim, ("sim", i.id.as_str()), d.sim, zone == Zone::Similar, y(y_sim) + 54.0);
+    }
+    if zone == Zone::Episodes {
+        ui.grad_v(rect(0.0, ui.h - 90.0, ui.w, 90.0), Color32::TRANSPARENT, BG);
+        let mut h = vec![(Glyph::A, "Play"), (Glyph::X, "Watched on/off")];
+        if zones.contains(&Zone::Seasons) {
+            h.push((Glyph::Shoulders, "Season"));
+        }
+        h.push((Glyph::B, "Back"));
+        ui.hints(&h);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn grid_moves_stay_inside() {
+        // 7 columns, 9 titles: the second row has two.
+        assert_eq!(grid_move(6, 9, 7, Key::Right), 6);
+        assert_eq!(grid_move(6, 9, 7, Key::Down), 8);
+        assert_eq!(grid_move(8, 9, 7, Key::Right), 8);
+        assert_eq!(grid_move(8, 9, 7, Key::Down), 8);
+        assert_eq!(grid_move(8, 9, 7, Key::Up), 1);
+        assert_eq!(grid_move(0, 0, 7, Key::Down), 0);
+    }
+}

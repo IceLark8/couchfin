@@ -1,0 +1,623 @@
+//! Drawing helpers on top of egui's painter. The canvas is always 1080 points
+//! high, so sizes below read as pixels on a 1080p TV and scale up on 4K.
+use crate::api::Api;
+use crate::load::mark_dirty;
+use egui::epaint::{Mesh, PathShape, RectShape, StrokeKind, Vertex};
+use egui::text::{LayoutJob, TextFormat};
+use egui::*;
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+
+pub const BG: Color32 = Color32::from_rgb(11, 11, 15);
+pub const PANEL: Color32 = Color32::from_rgb(30, 30, 37);
+pub const ACCENT: Color32 = Color32::from_rgb(232, 62, 66);
+pub const WHITE: Color32 = Color32::WHITE;
+pub const DIM: Color32 = Color32::from_rgb(178, 178, 188);
+pub const FAINT: Color32 = Color32::from_rgb(122, 122, 134);
+pub const MARGIN: f32 = 96.0;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Weight {
+    Regular,
+    Semi,
+    Heavy,
+}
+pub use Weight::*;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Pad {
+    Xbox,
+    PlayStation,
+    Keyboard,
+}
+#[derive(Clone, Copy, PartialEq)]
+pub enum Glyph {
+    A,
+    B,
+    X,
+    Y,
+    Shoulders,
+    Start,
+}
+#[derive(Clone, Copy, PartialEq)]
+pub enum Icon {
+    Play,
+    Pause,
+    Back10,
+    Fwd10,
+    Next,
+    Episodes,
+    Captions,
+    Plus,
+    Check,
+    Eye,
+    Search,
+    Restart,
+    User,
+}
+
+enum Slot {
+    Loading,
+    Ready { tex: TextureHandle, born: f64, used: u64 },
+    Failed(f64),
+}
+type Queue = Arc<(Mutex<Vec<(String, Api)>>, Condvar)>;
+
+/// Network images: decoded on worker threads, newest request first.
+pub struct Images {
+    slots: HashMap<String, Slot>,
+    queue: Queue,
+    rx: mpsc::Receiver<(String, Option<ColorImage>)>,
+}
+impl Images {
+    fn new() -> Self {
+        let queue: Queue = Default::default();
+        let (tx, rx) = mpsc::channel();
+        for _ in 0..4 {
+            let (q, tx) = (queue.clone(), tx.clone());
+            std::thread::spawn(move || {
+                loop {
+                    let (url, api) = {
+                        let mut g = q.0.lock().unwrap();
+                        loop {
+                            match g.pop() {
+                                Some(j) => break j,
+                                None => g = q.1.wait(g).unwrap(),
+                            }
+                        }
+                    };
+                    let img = api.bytes(&url).and_then(|b| Ok(image::load_from_memory(&b)?)).map(|i| {
+                        let i = i.to_rgba8();
+                        ColorImage::from_rgba_unmultiplied([i.width() as usize, i.height() as usize], i.as_raw())
+                    });
+                    if tx.send((url, img.ok())).is_err() {
+                        return;
+                    }
+                    mark_dirty();
+                }
+            });
+        }
+        Self { slots: HashMap::new(), queue, rx }
+    }
+    fn collect(&mut self, ctx: &Context, now: f64, frame: u64) {
+        while let Ok((url, img)) = self.rx.try_recv() {
+            let slot = match img {
+                Some(i) => Slot::Ready {
+                    tex: ctx.load_texture("net", i, TextureOptions::LINEAR.with_mipmap_mode(Some(TextureFilter::Linear))),
+                    born: now,
+                    used: frame,
+                },
+                None => Slot::Failed(now),
+            };
+            self.slots.insert(url, slot);
+        }
+        const KEEP: usize = 260;
+        let mut ages: Vec<u64> =
+            self.slots.values().filter_map(|s| if let Slot::Ready { used, .. } = s { Some(*used) } else { None }).collect();
+        if ages.len() > KEEP {
+            ages.sort_unstable();
+            let cut = ages[ages.len() - KEEP * 3 / 4];
+            self.slots.retain(|_, s| !matches!(s, Slot::Ready { used, .. } if *used < cut));
+        }
+    }
+    fn get(&mut self, api: &Api, url: &str, now: f64, frame: u64) -> Option<(TextureId, Vec2, f64)> {
+        match self.slots.get_mut(url) {
+            Some(Slot::Ready { tex, born, used }) => {
+                *used = frame;
+                return Some((tex.id(), tex.resolution_vec2(), *born));
+            }
+            Some(Slot::Loading) => return None,
+            Some(Slot::Failed(t)) if now - *t < 20.0 => return None,
+            _ => {}
+        }
+        self.slots.insert(url.into(), Slot::Loading);
+        self.queue.0.lock().unwrap().push((url.into(), api.clone()));
+        self.queue.1.notify_one();
+        None
+    }
+}
+
+#[derive(Default)]
+struct Backdrop {
+    cur: Option<String>,
+    prev: Option<String>,
+    want: Option<String>,
+    since: f64,
+    fade: f32,
+}
+
+pub struct Ui {
+    pub ctx: Context,
+    pub p: Painter,
+    pub w: f32,
+    pub h: f32,
+    pub ppp: f32,
+    pub dt: f32,
+    pub now: f64,
+    pub pad: Pad,
+    /// Set while something is still moving, so the main loop keeps drawing.
+    pub moving: bool,
+    pub api: Option<Api>,
+    frame: u64,
+    anims: HashMap<u64, (f32, u64)>,
+    images: Images,
+    back: Backdrop,
+}
+
+fn key(k: impl Hash) -> u64 {
+    let mut h = DefaultHasher::new();
+    k.hash(&mut h);
+    h.finish()
+}
+pub fn alpha(c: Color32, a: f32) -> Color32 {
+    c.gamma_multiply(a.clamp(0.0, 1.0))
+}
+pub fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
+    Rect::from_min_size(pos2(x, y), vec2(w, h))
+}
+
+impl Ui {
+    pub fn new() -> Self {
+        let ctx = Context::default();
+        let mut f = FontDefinitions::default();
+        for (n, b) in [
+            ("regular", &include_bytes!("../assets/Inter-Regular.otf")[..]),
+            ("semi", include_bytes!("../assets/Inter-SemiBold.otf")),
+            ("heavy", include_bytes!("../assets/Inter-ExtraBold.otf")),
+        ] {
+            f.font_data.insert(n.into(), Arc::new(FontData::from_static(b)));
+            // egui's own fonts stay behind as fallback for symbols and emoji.
+            let mut chain = vec![n.to_string()];
+            chain.extend(f.families[&FontFamily::Proportional].iter().filter(|x| *x != "regular").cloned());
+            f.families.insert(FontFamily::Name(n.into()), chain);
+        }
+        ctx.set_fonts(f);
+        let p = Painter::new(ctx.clone(), LayerId::background(), Rect::EVERYTHING);
+        Self {
+            ctx,
+            p,
+            w: 1920.0,
+            h: 1080.0,
+            ppp: 1.0,
+            dt: 0.0,
+            now: 0.0,
+            pad: Pad::Xbox,
+            moving: false,
+            api: None,
+            frame: 0,
+            anims: HashMap::new(),
+            images: Images::new(),
+            back: Backdrop::default(),
+        }
+    }
+
+    pub fn begin(&mut self, px: (u32, u32), now: f64, dt: f32) {
+        // Fit 1920x1080 inside the window; wider windows simply get more room.
+        self.ppp = (px.1 as f32 / 1080.0).min(px.0 as f32 / 1920.0).max(0.25);
+        (self.w, self.h) = (px.0 as f32 / self.ppp, px.1 as f32 / self.ppp);
+        let mut input = RawInput {
+            screen_rect: Some(rect(0.0, 0.0, self.w, self.h)),
+            time: Some(now),
+            max_texture_side: Some(8192),
+            ..Default::default()
+        };
+        input.viewports.entry(ViewportId::ROOT).or_default().native_pixels_per_point = Some(self.ppp);
+        self.ctx.begin_pass(input);
+        (self.now, self.dt, self.moving) = (now, dt, false);
+        self.frame += 1;
+        self.p = self.ctx.layer_painter(LayerId::background());
+        self.images.collect(&self.ctx, now, self.frame);
+        let f = self.frame;
+        self.anims.retain(|_, a| a.1 + 120 > f);
+    }
+
+    /// Move smoothly towards `target`; the first call starts there.
+    pub fn ease(&mut self, k: impl Hash, target: f32, speed: f32) -> f32 {
+        self.ease_from(k, target, target, speed)
+    }
+    pub fn ease_from(&mut self, k: impl Hash, start: f32, target: f32, speed: f32) -> f32 {
+        let a = self.anims.entry(key(k)).or_insert((start, self.frame));
+        a.1 = self.frame;
+        a.0 += (target - a.0) * (1.0 - (-self.dt * speed).exp());
+        if (target - a.0).abs() < 0.002 * target.abs().max(1.0) {
+            a.0 = target;
+        } else {
+            self.moving = true;
+        }
+        a.0
+    }
+
+    // ---- text ----
+    pub fn layout(&self, s: &str, size: f32, w: Weight, c: Color32, width: f32, rows: usize) -> Arc<Galley> {
+        let fam = match w {
+            Regular => "regular",
+            Semi => "semi",
+            Heavy => "heavy",
+        };
+        let mut j = LayoutJob::single_section(
+            s.to_owned(),
+            TextFormat {
+                font_id: FontId::new(size, FontFamily::Name(fam.into())),
+                color: c,
+                line_height: Some((size * if rows > 1 { 1.38 } else { 1.2 }).round()),
+                ..Default::default()
+            },
+        );
+        j.wrap.max_width = width;
+        j.wrap.max_rows = rows;
+        j.wrap.break_anywhere = rows == 1;
+        self.p.layout_job(j)
+    }
+    /// One line; `align` 0 = left, 0.5 = centre, 1 = right of `at`. Returns its width.
+    pub fn text(&self, at: Pos2, align: f32, s: &str, size: f32, w: Weight, c: Color32) -> f32 {
+        self.text_max(at, align, s, size, w, c, f32::INFINITY)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_max(&self, at: Pos2, align: f32, s: &str, size: f32, w: Weight, c: Color32, max: f32) -> f32 {
+        let g = self.layout(s, size, w, c, max, 1);
+        let width = g.size().x;
+        self.p.galley(at - vec2(width * align, 0.0), g, c);
+        width
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn para(&self, at: Pos2, s: &str, size: f32, w: Weight, c: Color32, width: f32, rows: usize) -> f32 {
+        let g = self.layout(s, size, w, c, width, rows);
+        let h = g.size().y;
+        self.p.galley(at, g, c);
+        h
+    }
+
+    // ---- shapes ----
+    pub fn fill(&self, r: Rect, radius: f32, c: Color32) {
+        self.p.rect_filled(r, radius, c);
+    }
+    /// Corner colours: top-left, top-right, bottom-left, bottom-right.
+    pub fn grad(&self, r: Rect, c: [Color32; 4]) {
+        let mut m = Mesh::default();
+        for (p, c) in [r.left_top(), r.right_top(), r.left_bottom(), r.right_bottom()].into_iter().zip(c) {
+            m.vertices.push(Vertex { pos: p, uv: epaint::WHITE_UV, color: c });
+        }
+        m.indices = vec![0, 1, 2, 2, 1, 3];
+        self.p.add(m);
+    }
+    pub fn grad_v(&self, r: Rect, top: Color32, bottom: Color32) {
+        self.grad(r, [top, top, bottom, bottom]);
+    }
+    pub fn grad_h(&self, r: Rect, left: Color32, right: Color32) {
+        self.grad(r, [left, right, left, right]);
+    }
+    /// The white focus ring around a card, `t` in 0..=1.
+    pub fn ring(&self, r: Rect, radius: f32, t: f32) {
+        if t > 0.01 {
+            self.p.rect_stroke(r.expand(7.0), radius + 7.0, Stroke::new(4.0, alpha(WHITE, t)), StrokeKind::Inside);
+        }
+    }
+    pub fn bar(&self, r: Rect, t: f32) {
+        self.fill(r, r.height() / 2.0, Color32::from_white_alpha(80));
+        if t > 0.0 {
+            let w = (r.width() * t).max(r.height());
+            self.fill(Rect::from_min_size(r.min, vec2(w, r.height())), r.height() / 2.0, ACCENT);
+        }
+    }
+
+    // ---- images ----
+    pub fn px(&self, points: f32) -> u32 {
+        // Round up to steps so window sizes do not multiply cached variants.
+        (((points * self.ppp) / 160.0).ceil() as u32 * 160).min(2560)
+    }
+    /// Draw a network image cropped to fill `r`. False while it is not there yet.
+    pub fn image(&mut self, r: Rect, url: Option<&str>, radius: f32, a: f32) -> bool {
+        if !self.p.clip_rect().intersects(r) {
+            return false;
+        }
+        let got = match (&self.api, url) {
+            (Some(api), Some(u)) => self.images.get(api, u, self.now, self.frame),
+            _ => None,
+        };
+        let fade = got.map_or(0.0, |g| ((self.now - g.2) / 0.22).clamp(0.0, 1.0) as f32);
+        if fade < 1.0 {
+            self.fill(r, radius, alpha(PANEL, a));
+        }
+        let Some((id, size, _)) = got else { return false };
+        self.moving |= fade < 1.0;
+        let (ri, rr) = (size.x / size.y, r.width() / r.height());
+        let uv = if ri > rr { vec2(rr / ri, 1.0) } else { vec2(1.0, ri / rr) };
+        self.p.add(
+            RectShape::filled(r, radius, alpha(WHITE, a * fade))
+                .with_texture(id, Rect::from_center_size(pos2(0.5, 0.5), uv)),
+        );
+        true
+    }
+    /// One tile out of a sprite sheet; `tile` is in the sheet's own pixels.
+    /// Sheets may be cut short, so positions are taken from the real picture size.
+    pub fn sprite(&mut self, r: Rect, url: &str, tile: Rect, radius: f32, a: f32) {
+        self.fill(r, radius, alpha(PANEL, a));
+        let Some(api) = &self.api else { return };
+        if let Some((id, s, _)) = self.images.get(api, url, self.now, self.frame) {
+            let uv = Rect::from_min_max((tile.min.to_vec2() / s).to_pos2(), (tile.max.to_vec2() / s).to_pos2());
+            self.p.add(RectShape::filled(r, radius, alpha(WHITE, a)).with_texture(id, uv));
+        }
+    }
+    /// Draw a logo at its own aspect ratio, bottom-left at `at`.
+    pub fn logo(&mut self, at: Pos2, max: Vec2, url: Option<&str>) -> bool {
+        let (Some(api), Some(u)) = (&self.api, url) else { return false };
+        let Some((id, s, _)) = self.images.get(api, u, self.now, self.frame) else { return false };
+        let s = s * (max.x / s.x).min(max.y / s.y);
+        self.p.image(
+            id,
+            Rect::from_min_size(at - vec2(0.0, s.y), s),
+            Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+            WHITE,
+        );
+        true
+    }
+
+    /// Full-screen art that cross-fades once the next picture has loaded.
+    pub fn backdrop(&mut self, url: Option<String>, strength: f32) {
+        self.fill(rect(0.0, 0.0, self.w, self.h), 0.0, BG);
+        if url != self.back.want {
+            self.back.want = url;
+            self.back.since = self.now;
+        }
+        // Wait for the focus to settle before downloading full-size art.
+        if self.back.want != self.back.cur {
+            if self.now - self.back.since > 0.14 {
+                let ready = match (&self.api, &self.back.want) {
+                    (Some(api), Some(u)) => self.images.get(api, u, self.now, self.frame).is_some(),
+                    _ => true,
+                };
+                if ready {
+                    self.back.prev = self.back.cur.take();
+                    self.back.cur = self.back.want.clone();
+                    self.back.fade = 0.0;
+                }
+            } else {
+                self.moving = true;
+            }
+        }
+        if self.back.fade < 1.0 {
+            self.back.fade = (self.back.fade + self.dt / 0.35).min(1.0);
+            self.moving = true;
+        }
+        // Art sits top right and melts into the background, like a streaming app.
+        let art = rect(self.w * 0.28, 0.0, self.w * 0.72, self.w * 0.72 * 9.0 / 16.0);
+        let f = self.back.fade;
+        for (u, a) in [(self.back.prev.clone(), 1.0 - f), (self.back.cur.clone(), f)] {
+            let (Some(api), Some(u)) = (&self.api, u) else { continue };
+            if a <= 0.0 {
+                continue;
+            }
+            if let Some((id, size, _)) = self.images.get(api, &u, self.now, self.frame) {
+                let ri = size.x / size.y / (16.0 / 9.0);
+                let uv = if ri > 1.0 { vec2(1.0 / ri, 1.0) } else { vec2(1.0, ri) };
+                self.p.image(id, art, Rect::from_center_size(pos2(0.5, 0.5), uv), alpha(WHITE, a * strength));
+            }
+        }
+        let clear = Color32::TRANSPARENT;
+        self.grad_h(rect(art.left() - 1.0, 0.0, art.width() * 0.62, art.height()), BG, clear);
+        self.grad_v(rect(art.left() - 1.0, art.height() * 0.35, art.width() + 2.0, art.height() * 0.65 + 1.0), clear, BG);
+        self.grad_v(rect(0.0, 0.0, self.w, 170.0), alpha(BG, 0.75), clear);
+    }
+
+    // ---- icons ----
+    fn poly(&self, pts: Vec<Pos2>, c: Color32) {
+        self.p.add(PathShape::convex_polygon(pts, c, Stroke::NONE));
+    }
+    fn line(&self, pts: Vec<Pos2>, w: f32, c: Color32) {
+        self.p.add(PathShape::line(pts, Stroke::new(w, c)));
+    }
+    pub fn icon(&self, i: Icon, o: Pos2, s: f32, c: Color32) {
+        let at = |x: f32, y: f32| o + vec2(x, y) * s; // icon space is -0.5..0.5
+        let w = (s * 0.09).max(2.0);
+        let arc = |from: f32, to: f32, r: f32| -> Vec<Pos2> {
+            (0..=28)
+                .map(|k| (from + (to - from) * k as f32 / 28.0).to_radians())
+                .map(|a| at(a.cos() * r, a.sin() * r))
+                .collect()
+        };
+        match i {
+            Icon::Play => self.poly(vec![at(-0.32, -0.42), at(0.44, 0.0), at(-0.32, 0.42)], c),
+            Icon::Pause => {
+                for x in [-0.32, 0.1] {
+                    self.fill(Rect::from_min_max(at(x, -0.4), at(x + 0.22, 0.4)), s * 0.05, c);
+                }
+            }
+            Icon::Back10 | Icon::Fwd10 | Icon::Restart => {
+                let m = if i == Icon::Fwd10 { -1.0 } else { 1.0 };
+                let pts = arc(-65.0, 215.0, 0.44).into_iter().map(|p| pos2(o.x + (p.x - o.x) * m, p.y)).collect();
+                self.line(pts, w, c);
+                let tip = |x: f32, y: f32| at(x * m, y);
+                self.poly(vec![tip(-0.02, -0.40), tip(0.24, -0.62), tip(0.24, -0.18)], c);
+                if i != Icon::Restart {
+                    self.text(at(0.0, -0.2), 0.5, "10", s * 0.34, Heavy, c);
+                }
+            }
+            Icon::Next => {
+                self.poly(vec![at(-0.38, -0.38), at(0.24, 0.0), at(-0.38, 0.38)], c);
+                self.fill(Rect::from_min_max(at(0.26, -0.38), at(0.38, 0.38)), 1.0, c);
+            }
+            Icon::Episodes => {
+                self.p.rect_stroke(
+                    Rect::from_min_max(at(-0.44, -0.12), at(0.24, 0.40)),
+                    s * 0.06,
+                    Stroke::new(w, c),
+                    StrokeKind::Inside,
+                );
+                self.line(vec![at(-0.26, -0.26), at(0.36, -0.26), at(0.36, 0.22)], w, c);
+                self.line(vec![at(-0.12, -0.42), at(0.48, -0.42), at(0.48, 0.06)], w, c);
+            }
+            Icon::Captions => {
+                self.p.rect_stroke(
+                    Rect::from_min_max(at(-0.46, -0.38), at(0.46, 0.32)),
+                    s * 0.08,
+                    Stroke::new(w, c),
+                    StrokeKind::Inside,
+                );
+                self.line(vec![at(-0.28, 0.12), at(0.06, 0.12)], w, c);
+                self.line(vec![at(0.16, 0.12), at(0.28, 0.12)], w, c);
+                self.line(vec![at(-0.28, -0.08), at(-0.12, -0.08)], w, c);
+                self.line(vec![at(-0.02, -0.08), at(0.28, -0.08)], w, c);
+            }
+            Icon::Plus => {
+                self.line(vec![at(-0.38, 0.0), at(0.38, 0.0)], w, c);
+                self.line(vec![at(0.0, -0.38), at(0.0, 0.38)], w, c);
+            }
+            Icon::Check => self.line(vec![at(-0.38, 0.02), at(-0.1, 0.3), at(0.4, -0.3)], w * 1.1, c),
+            Icon::Eye => {
+                let lid = |m: f32| (0..=16).map(|k| k as f32 / 16.0).map(|t| at(t - 0.5, m * 0.3 * (t * std::f32::consts::PI).sin())).collect();
+                self.line(lid(1.0), w, c);
+                self.line(lid(-1.0), w, c);
+                self.p.circle_filled(o, s * 0.13, c);
+            }
+            Icon::Search => {
+                self.p.circle_stroke(at(-0.08, -0.08), s * 0.3, Stroke::new(w, c));
+                self.line(vec![at(0.14, 0.14), at(0.42, 0.42)], w, c);
+            }
+            Icon::User => {
+                self.p.circle_filled(at(0.0, -0.2), s * 0.2, c);
+                let mut body = arc(180.0, 360.0, 0.38);
+                body.iter_mut().for_each(|p| p.y += s * 0.42);
+                self.poly(body, c);
+            }
+        }
+    }
+
+    /// Pill button; `t` is how focused it is. Returns its width.
+    pub fn button(&self, at: Pos2, icon: Option<Icon>, label: &str, t: f32) -> f32 {
+        let fg = WHITE.lerp_to_gamma(Color32::from_rgb(15, 15, 20), t);
+        let g = self.layout(label, 28.0, Semi, fg, 700.0, 1);
+        let pad = 34.0;
+        let iw = if icon.is_some() { 44.0 } else { 0.0 };
+        let r = Rect::from_min_size(at, vec2(g.size().x + iw + pad * 2.0, 68.0));
+        self.fill(r.expand(t * 3.0), 12.0, Color32::from_white_alpha(38).lerp_to_gamma(WHITE, t));
+        if let Some(i) = icon {
+            self.icon(i, pos2(at.x + pad + 13.0, r.center().y), 27.0, fg);
+        }
+        self.p.galley(pos2(at.x + pad + iw, r.center().y - g.size().y / 2.0), g, fg);
+        r.width()
+    }
+
+    fn glyph(&self, g: Glyph, c: Pos2) -> f32 {
+        let word = |s: &str| {
+            let gal = self.layout(s, 18.0, Semi, BG, 200.0, 1);
+            let r = Rect::from_center_size(c + vec2(gal.size().x / 2.0 - 6.0, 0.0), gal.size() + vec2(18.0, 8.0));
+            self.fill(r, 7.0, DIM);
+            self.p.galley(r.center() - gal.size() / 2.0, gal, BG);
+            r.right() - c.x
+        };
+        match (self.pad, g) {
+            (Pad::Keyboard, _) => word(match g {
+                Glyph::A => "Enter",
+                Glyph::B => "Esc",
+                Glyph::X => "X",
+                Glyph::Y => "Y",
+                Glyph::Shoulders => "PgUp / PgDn",
+                Glyph::Start => "Tab",
+            }),
+            (Pad::PlayStation, Glyph::Shoulders) => word("L1 / R1"),
+            (_, Glyph::Shoulders) => word("LB / RB"),
+            (Pad::PlayStation, Glyph::Start) => word("Options"),
+            (_, Glyph::Start) => word("Menu"),
+            (pad, g) => {
+                self.p.circle_filled(c, 16.0, DIM);
+                if pad == Pad::PlayStation {
+                    let s = Stroke::new(3.0, BG);
+                    let l = |a: Vec2, b: Vec2| self.p.line_segment([c + a, c + b], s);
+                    match g {
+                        Glyph::A => {
+                            l(vec2(-6., -6.), vec2(6., 6.));
+                            l(vec2(-6., 6.), vec2(6., -6.));
+                        }
+                        Glyph::B => {
+                            self.p.circle_stroke(c, 7.0, s);
+                        }
+                        Glyph::X => {
+                            self.p.rect_stroke(Rect::from_center_size(c, vec2(14., 14.)), 0.0, s, StrokeKind::Middle);
+                        }
+                        _ => {
+                            let v = [c + vec2(0., -8.), c + vec2(8., 6.), c + vec2(-8., 6.)];
+                            self.p.add(PathShape::closed_line(v.to_vec(), s));
+                        }
+                    }
+                } else {
+                    let s = match g {
+                        Glyph::A => "A",
+                        Glyph::B => "B",
+                        Glyph::X => "X",
+                        _ => "Y",
+                    };
+                    self.text(c - vec2(0.0, 11.5), 0.5, s, 19.0, Heavy, BG);
+                }
+                16.0
+            }
+        }
+    }
+    /// Controller hints, right-aligned along the bottom edge.
+    pub fn hints(&self, items: &[(Glyph, &str)]) {
+        let mut widths = vec![];
+        for (_, s) in items {
+            widths.push(self.layout(s, 22.0, Regular, DIM, 600.0, 1).size().x);
+        }
+        let glyph_w = |g: Glyph| match (self.pad, g) {
+            (Pad::Keyboard, Glyph::X | Glyph::Y) => 38.0,
+            (Pad::Keyboard, Glyph::Shoulders) => 128.0,
+            (Pad::Keyboard, _) => 66.0,
+            (_, Glyph::Shoulders | Glyph::Start) => 88.0,
+            _ => 40.0,
+        };
+        let total: f32 = items.iter().zip(&widths).map(|((g, _), w)| glyph_w(*g) + w + 34.0).sum::<f32>() - 34.0;
+        let (mut x, y) = (self.w - MARGIN - total, self.h - 46.0);
+        for ((g, s), w) in items.iter().zip(widths) {
+            self.glyph(*g, pos2(x + 16.0, y));
+            x += glyph_w(*g);
+            self.text(pos2(x + 4.0, y - 13.0), 0.0, s, 22.0, Regular, DIM);
+            x += w + 34.0;
+        }
+    }
+
+    pub fn spinner(&mut self, c: Pos2, r: f32) {
+        self.moving = true;
+        let a = (self.now * 5.0) as f32;
+        let pts = (0..=24).map(|i| a + i as f32 / 24.0 * 4.6).map(|t| c + vec2(t.cos(), t.sin()) * r).collect();
+        self.line(pts, r * 0.16, WHITE);
+    }
+    pub fn clip(&mut self, r: Rect, f: impl FnOnce(&mut Self)) {
+        let outer = self.p.clone();
+        self.p = outer.with_clip_rect(r);
+        f(self);
+        self.p = outer;
+    }
+    pub fn with_alpha(&mut self, a: f32, f: impl FnOnce(&mut Self)) {
+        let outer = self.p.clone();
+        self.p.set_opacity(a);
+        f(self);
+        self.p = outer;
+    }
+    /// Forget pictures from another server.
+    pub fn reset_images(&mut self) {
+        self.images.slots.clear();
+        self.back = Backdrop::default();
+        self.images.queue.0.lock().unwrap().clear();
+    }
+}
