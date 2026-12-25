@@ -4,6 +4,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use libloading::Library;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr::{null, null_mut};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 type Handle = *mut c_void;
@@ -48,10 +49,10 @@ struct GlFbo {
 
 macro_rules! api {
     ($($name:ident : fn($($a:ty),*) $(-> $r:ty)?;)*) => {
-        struct Api { $($name: unsafe extern "C" fn($($a),*) $(-> $r)?,)* _lib: Library }
+        struct Api { $($name: unsafe extern "C" fn($($a),*) $(-> $r)?,)* }
         impl Api {
-            unsafe fn load(lib: Library) -> Result<Self> {
-                unsafe { Ok(Self { $($name: *lib.get(concat!("mpv_", stringify!($name), "\0").as_bytes())?,)* _lib: lib }) }
+            unsafe fn load(lib: &Library) -> Result<Self> {
+                unsafe { Ok(Self { $($name: *lib.get(concat!("mpv_", stringify!($name), "\0").as_bytes())?,)* }) }
             }
         }
     };
@@ -102,6 +103,16 @@ extern "C" fn get_proc(_: *mut c_void, name: *const c_char) -> *mut c_void {
     unsafe { sdl2::sys::SDL_GL_GetProcAddress(name) as *mut c_void }
 }
 
+/// Loaded once and never unloaded: mpv's own threads can still be finishing
+/// after it reports being destroyed, and would crash without their code.
+fn lib() -> Result<&'static Library> {
+    static LIB: OnceLock<Library> = OnceLock::new();
+    if let Some(l) = LIB.get() {
+        return Ok(l);
+    }
+    let l = open_lib()?;
+    Ok(LIB.get_or_init(|| l))
+}
 fn open_lib() -> Result<Library> {
     let names: &[&str] = if cfg!(windows) {
         &["libmpv-2.dll", "mpv-2.dll"]
@@ -127,6 +138,19 @@ fn open_lib() -> Result<Library> {
     Err(anyhow!("{last:?}")).context("The video library (libmpv) could not be loaded")
 }
 
+/// libmpv refuses to start unless numbers use the C locale. Not thread-safe,
+/// so this belongs at the start of the program.
+pub fn plain_numbers() {
+    #[cfg(unix)]
+    unsafe {
+        unsafe extern "C" {
+            fn setlocale(cat: c_int, l: *const c_char) -> *mut c_char;
+        }
+        const LC_NUMERIC: c_int = 1;
+        setlocale(LC_NUMERIC, c"C".as_ptr());
+    }
+}
+
 impl Mpv {
     /// Must be called with the GL context current; the value must also be
     /// dropped on that thread, before the GL context.
@@ -150,17 +174,8 @@ impl Mpv {
 
     /// An mpv without a picture, for asking about and testing sound.
     fn bare(extra: &[(&str, &str)]) -> Result<Self> {
-        // libmpv refuses to start unless numbers use the C locale.
-        #[cfg(unix)]
         unsafe {
-            unsafe extern "C" {
-                fn setlocale(cat: c_int, l: *const c_char) -> *mut c_char;
-            }
-            const LC_NUMERIC: c_int = 1;
-            setlocale(LC_NUMERIC, c"C".as_ptr());
-        }
-        unsafe {
-            let api = Api::load(open_lib()?)?;
+            let api = Api::load(lib()?)?;
             let h = (api.create)();
             if h.is_null() {
                 bail!("mpv could not start");
@@ -175,6 +190,15 @@ impl Mpv {
                 ("input-vo-keyboard", "no"),
                 ("terminal", "no"),
                 ("ytdl", "no"),
+                // The built-in scripts are for mpv's own window.
+                ("load-scripts", "no"),
+                ("load-stats-overlay", "no"),
+                ("load-console", "no"),
+                ("load-auto-profiles", "no"),
+                ("load-select", "no"),
+                ("load-positioning", "no"),
+                ("load-commands", "no"),
+                ("load-context-menu", "no"),
                 ("keep-open", "no"),
                 ("idle", "yes"),
                 ("cache", "yes"),
@@ -199,6 +223,12 @@ impl Mpv {
             #[cfg(feature = "testpad")]
             if let Ok(ao) = std::env::var("COUCHFIN_AO") {
                 m.option("ao", &ao);
+            }
+            #[cfg(feature = "testpad")]
+            for o in std::env::var("COUCHFIN_MPV").unwrap_or_default().split(' ') {
+                if let Some((k, v)) = o.split_once('=') {
+                    m.option(k, v);
+                }
             }
             m.check((m.api.initialize)(m.h))?;
             (m.api.request_log_messages)(m.h, c"error".as_ptr());

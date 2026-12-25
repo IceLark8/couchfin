@@ -8,6 +8,7 @@ mod load;
 mod mpv;
 mod osk;
 mod player;
+mod sheet;
 #[cfg(feature = "testpad")]
 mod testpad;
 mod ui;
@@ -69,6 +70,8 @@ fn run() -> Result<()> {
     let gl = Arc::new(unsafe { glow::Context::from_loader_function(|s| video.gl_get_proc_address(s) as *const _) });
     let mut painter = egui_glow::Painter::new(gl.clone(), "", None, true).map_err(|e| anyhow!("{e}"))?;
 
+    // SDL has set itself up by now, and no other thread is running yet.
+    mpv::plain_numbers();
     let mut input = input::Input::new(sdl.game_controller().map_err(e)?);
     let mut events = sdl.event_pump().map_err(e)?;
     let mut ui = ui::Ui::new();

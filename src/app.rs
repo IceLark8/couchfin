@@ -4,7 +4,8 @@ use crate::config::Config;
 use crate::input::{In, Key};
 use crate::load::{Load, mark_dirty};
 use crate::osk::{Osk, OskEvent};
-use crate::player::{Out, Player, episode_row, minutes};
+use crate::player::{Out, Player, QUALITIES, episode_row, minutes};
+use crate::sheet::{Col, Kind, Row, Sheet};
 use crate::ui::*;
 use anyhow::Result;
 use egui::{Color32, pos2, vec2};
@@ -67,13 +68,15 @@ enum Tab {
     Home,
     Movies,
     Shows,
+    Collections,
     Settings,
 }
-const TABS: [(Tab, &str); 5] = [
+const TABS: [(Tab, &str); 6] = [
     (Tab::Search, "Search"),
     (Tab::Home, "Home"),
     (Tab::Movies, "Movies"),
     (Tab::Shows, "Shows"),
+    (Tab::Collections, "Collections"),
     (Tab::Settings, "Settings"),
 ];
 const SORTS: [(&str, &str); 4] = [
@@ -82,6 +85,13 @@ const SORTS: [(&str, &str); 4] = [
     ("PremiereDate,SortName&sortOrder=Descending", "Release date"),
     ("CommunityRating,SortName&sortOrder=Descending", "Rating"),
 ];
+const SHOWS: [(&str, &str); 5] = [
+    ("", "Everything"),
+    ("&isPlayed=false", "Not watched"),
+    ("&isPlayed=true", "Watched"),
+    ("&filters=IsResumable", "Started"),
+    ("&isFavorite=true", "My List"),
+];
 struct Grid {
     kind: &'static str,
     items: Vec<Item>,
@@ -89,20 +99,77 @@ struct Grid {
     load: Option<Load<Page>>,
     error: Option<String>,
     sort: usize,
+    show: usize,
+    genre: String,
+    genres: Option<Load<Vec<String>>>,
     at: usize,
+    /// The filter panel, while open.
+    sheet: Option<Sheet>,
 }
 impl Grid {
     fn new(kind: &'static str) -> Self {
-        Self { kind, items: vec![], total: None, load: None, error: None, sort: 0, at: 0 }
+        Self { kind, items: vec![], total: None, load: None, error: None, sort: 0, show: 0, genre: String::new(), genres: None, at: 0, sheet: None }
     }
     fn more(&mut self, api: &Api) {
         if self.load.is_some() || self.error.is_some() || self.total.is_some_and(|t| self.items.len() >= t) {
             return;
         }
+        if self.genres.is_none() && self.kind != "BoxSet" {
+            let (a, kind) = (api.clone(), self.kind);
+            self.genres = Some(Load::start(move || a.genres(kind)));
+        }
         let (api, kind, sort, n) = (api.clone(), self.kind, SORTS[self.sort].0, self.items.len());
-        self.load = Some(Load::start(move || api.library(kind, sort, n)));
+        let (show, genre) = (SHOWS[self.show].0, self.genre.clone());
+        self.load = Some(Load::start(move || api.library(kind, sort, show, &genre, n)));
+    }
+    /// Start over with the current sorting and filters.
+    fn restart(&mut self) {
+        (self.items, self.total, self.load, self.error, self.at) = (vec![], None, None, None, 0);
+    }
+    fn open_sheet(&mut self) {
+        let rows = |l: &[(&str, &str)]| l.iter().map(|s| Row::new("", s.1)).collect();
+        let mut cols = vec![Col::new(Kind::Sort, "Sort by", 380.0, rows(&SORTS), Some(self.sort))];
+        if self.kind != "BoxSet" {
+            cols.push(Col::new(Kind::Show, "Show", 380.0, rows(&SHOWS), Some(self.show)));
+            let mut g = vec![Row::new("", "All genres")];
+            let known = self.genres.as_ref().and_then(|g| g.ok()).map_or(&[][..], |v| v);
+            g.extend(known.iter().map(|n| Row::new(n, n)));
+            let at = g.iter().position(|r| r.id == self.genre);
+            cols.push(Col::new(Kind::Genre, "Genre", 520.0, g, at));
+        }
+        self.sheet = Some(Sheet::new(cols));
+    }
+    fn sheet_key(&mut self, k: Key) {
+        let Some(s) = &mut self.sheet else { return };
+        if matches!(k, Key::B | Key::X) {
+            self.sheet = None;
+            return;
+        }
+        let Some((kind, row)) = s.key(k) else { return };
+        let col = &mut s.cols[s.col];
+        col.chosen = Some(row);
+        match kind {
+            Kind::Sort => self.sort = row,
+            Kind::Show => self.show = row,
+            _ => self.genre = col.rows[row].id.clone(),
+        }
+        self.restart();
+    }
+    /// What the list is narrowed to, for the heading.
+    fn summary(&self) -> String {
+        let mut v = vec![SORTS[self.sort].1];
+        if self.show > 0 {
+            v.push(SHOWS[self.show].1);
+        }
+        if !self.genre.is_empty() {
+            v.push(&self.genre);
+        }
+        v.join("  ·  ")
     }
     fn poll(&mut self) {
+        if let Some(g) = &mut self.genres {
+            g.poll();
+        }
         let Some(l) = &mut self.load else { return };
         if !l.poll() {
             return;
@@ -137,6 +204,7 @@ struct Browse {
     cols: Vec<usize>,
     movies: Grid,
     shows: Grid,
+    sets: Grid,
     search: Search,
     set_at: usize,
     /// Outputs, once asked for, and the row picked while the list is open.
@@ -160,6 +228,7 @@ enum Act {
     Restart,
     List,
     Watched,
+    Version,
 }
 struct Details {
     item: Item,
@@ -175,12 +244,14 @@ struct Details {
     zone: Zone,
     btn: usize,
     sim: usize,
+    version: usize,
 }
 impl Details {
     fn new(api: &Api, item: Item) -> Self {
         // An episode opens its series page, on that episode.
         let id = if item.is_episode() { item.series_id.clone().unwrap_or(item.id.clone()) } else { item.id.clone() };
         let series = item.is_series() || item.is_episode();
+        let set = item.is_set();
         let (want_season, want_ep) =
             if item.is_episode() { (item.season_id.clone(), Some(item.id.clone())) } else { (None, None) };
         let item = if item.is_episode() {
@@ -196,17 +267,24 @@ impl Details {
         };
         let mut d = Self {
             full: load(api, &id, |a, id| a.item(id)),
-            similar: load(api, &id, |a, id| a.similar(id)),
+            similar: load(api, &id, if set { Api::children } else { Api::similar }),
             next: None,
             seasons: series.then(|| load(api, &id, |a, id| a.seasons(id))),
             season: 0,
             want_season,
             episodes: None,
             ep: 0,
-            zone: if want_ep.is_some() { Zone::Episodes } else { Zone::Buttons },
+            zone: if want_ep.is_some() {
+                Zone::Episodes
+            } else if set {
+                Zone::Similar
+            } else {
+                Zone::Buttons
+            },
             want_ep,
             btn: 0,
             sim: 0,
+            version: 0,
             item,
         };
         d.load_next(api);
@@ -232,7 +310,9 @@ impl Details {
     fn acts(&self) -> Vec<(Act, Icon, String)> {
         let i = &self.item;
         let mut v = vec![];
-        if i.is_series() {
+        if i.is_set() {
+            // A collection is only a way to its titles.
+        } else if i.is_series() {
             let label = match self.next.as_ref().and_then(|n| n.ok()) {
                 Some(Some(e)) => {
                     let n = match (e.parent_index_number, e.index_number) {
@@ -258,7 +338,13 @@ impl Details {
             if seen { Icon::Check } else { Icon::Eye },
             if seen { "Watched" } else { "Mark watched" }.into(),
         ));
+        if let Some(s) = i.media_sources.get(self.version).filter(|_| i.media_sources.len() > 1) {
+            v.push((Act::Version, Icon::Episodes, format!("Version: {}", s.label(&i.name))));
+        }
         v
+    }
+    fn source(&self) -> Option<String> {
+        self.item.media_sources.get(self.version).filter(|_| self.version > 0).map(|s| s.id.clone())
     }
     fn zones(&self) -> Vec<Zone> {
         let mut z = vec![Zone::Buttons];
@@ -286,7 +372,8 @@ enum Screen {
     Main { browse: Box<Browse>, details: Vec<Details> },
 }
 enum Go {
-    Play(String, Option<f64>),
+    /// Item, where to start, which of its files.
+    Play(String, Option<f64>, Option<String>),
     Open(Item),
     Close,
     /// Load the home rows again after a failure.
@@ -360,6 +447,7 @@ impl App {
                 cols: vec![],
                 movies: Grid::new("Movie"),
                 shows: Grid::new("Series"),
+                sets: Grid::new("BoxSet"),
                 search: Search {
                     osk: Osk::new("", false),
                     asked: String::new(),
@@ -460,9 +548,9 @@ impl App {
 
     fn go(&mut self, g: Go) {
         match g {
-            Go::Play(id, at) => {
+            Go::Play(id, at, source) => {
                 let Some(api) = self.api.clone() else { return };
-                match Player::new(api, &self.cfg, id, at) {
+                match Player::new(api, &self.cfg, id, at, source) {
                     Ok(p) => self.player = Some(p),
                     Err(e) => self.say(format!("{e:#}")),
                 }
@@ -627,11 +715,12 @@ impl App {
                 if let Some(r) = b.rows.ok() {
                     b.cols.resize(r.len(), 0);
                 }
-                for g in [&mut b.movies, &mut b.shows] {
+                for g in [&mut b.movies, &mut b.shows, &mut b.sets] {
                     g.poll();
                 }
                 match b.tab {
                     Tab::Movies if b.movies.at + 40 > b.movies.items.len() => b.movies.more(api),
+                    Tab::Collections if b.sets.at + 40 > b.sets.items.len() => b.sets.more(api),
                     Tab::Shows if b.shows.at + 40 > b.shows.items.len() => b.shows.more(api),
                     _ => {}
                 }
@@ -838,7 +927,9 @@ fn browse_key(b: &mut Browse, i: &In, clock: f64, cfg: &mut Config) -> Option<Go
         let n = (tab_at as i32 + by).clamp(0, TABS.len() as i32 - 1) as usize;
         b.tab = TABS[n].0;
     };
+    let panel = b.movies.sheet.is_some() || b.shows.sheet.is_some() || b.sets.sheet.is_some() || b.picking.is_some();
     match i {
+        In::Key(Key::LB | Key::RB, _) if panel => return None,
         In::Key(Key::LB, _) => {
             turn(b, -1);
             return None;
@@ -890,20 +981,22 @@ fn browse_key(b: &mut Browse, i: &In, clock: f64, cfg: &mut Config) -> Option<Go
                 In::Key(Key::B, _) => b.in_nav = true,
                 // These rows mean "carry on", so confirm starts playing.
                 In::Key(Key::A, _) if matches!(title.as_str(), "Continue Watching" | "Next Up") => {
-                    return Some(Go::Play(item.id.clone(), None));
+                    return Some(Go::Play(item.id.clone(), None, None));
                 }
                 In::Key(Key::A | Key::Y, _) => return Some(Go::Open(item.clone())),
                 _ => {}
             }
         }
-        Tab::Movies | Tab::Shows => {
-            let g = if b.tab == Tab::Movies { &mut b.movies } else { &mut b.shows };
+        Tab::Movies | Tab::Shows | Tab::Collections => {
+            let g = match b.tab {
+                Tab::Movies => &mut b.movies,
+                Tab::Shows => &mut b.shows,
+                _ => &mut b.sets,
+            };
             let n = g.items.len();
             match i {
-                In::Key(Key::X, _) => {
-                    let sort = (g.sort + 1) % SORTS.len();
-                    *g = Grid { sort, ..Grid::new(g.kind) };
-                }
+                In::Key(k, _) if g.sheet.is_some() => g.sheet_key(*k),
+                In::Key(Key::X, _) => g.open_sheet(),
                 In::Key(Key::A, _) if g.error.is_some() => g.error = None,
                 In::Key(Key::B, _) => {
                     if g.at >= COLS {
@@ -943,7 +1036,8 @@ fn browse_key(b: &mut Browse, i: &In, clock: f64, cfg: &mut Config) -> Option<Go
     None
 }
 
-const SETTINGS: usize = 7;
+const SETTINGS: usize = 10;
+const ASK_AFTER: [u32; 4] = [3, 5, 1, 0];
 fn settings_key(b: &mut Browse, i: &In, cfg: &mut Config) -> Option<Go> {
     let In::Key(k, _) = i else { return None };
     if let Some(at) = &mut b.picking {
@@ -969,11 +1063,21 @@ fn settings_key(b: &mut Browse, i: &In, cfg: &mut Config) -> Option<Go> {
         Key::Up => b.set_at -= 1,
         Key::Down => b.set_at = (b.set_at + 1).min(SETTINGS - 1),
         Key::B => b.in_nav = true,
-        Key::A | Key::Left | Key::Right if matches!(b.set_at, 1 | 3) => {
-            if b.set_at == 1 {
-                cfg.stereo = !cfg.stereo;
-            } else {
-                cfg.light = !cfg.light;
+        Key::A | Key::Left | Key::Right if matches!(b.set_at, 1 | 3..=6) => {
+            // Left goes back through the choices; the others go forward.
+            let turn = |at: usize, n: usize| if *k == Key::Left { (at + n - 1) % n } else { (at + 1) % n };
+            match b.set_at {
+                1 => cfg.stereo = !cfg.stereo,
+                3 => {
+                    let at = QUALITIES.iter().position(|q| q.1 == cfg.max_bitrate).unwrap_or(0);
+                    cfg.max_bitrate = QUALITIES[turn(at, QUALITIES.len())].1;
+                }
+                4 => cfg.auto_skip = !cfg.auto_skip,
+                5 => {
+                    let at = ASK_AFTER.iter().position(|a| *a == cfg.ask_after).unwrap_or(0);
+                    cfg.ask_after = ASK_AFTER[turn(at, ASK_AFTER.len())];
+                }
+                _ => cfg.light = !cfg.light,
             }
             cfg.save();
         }
@@ -984,8 +1088,8 @@ fn settings_key(b: &mut Browse, i: &In, cfg: &mut Config) -> Option<Go> {
                 b.picking = Some(usize::MAX);
             }
             2 => test_sound(b, cfg),
-            4 => return Some(Go::SignOut),
-            5 => return Some(Go::Server),
+            7 => return Some(Go::SignOut),
+            8 => return Some(Go::Server),
             _ => return Some(Go::Quit),
         },
         _ => {}
@@ -1054,10 +1158,11 @@ fn details_key(d: &mut Details, i: &In, api: &Api, saving: &mut Vec<Load<Value>>
                 match acts[d.btn.min(acts.len() - 1)].0 {
                     Act::Play if d.item.is_series() => {
                         let e = d.next.as_ref()?.ok()?.as_ref()?;
-                        return Some(Go::Play(e.id.clone(), None));
+                        return Some(Go::Play(e.id.clone(), None, None));
                     }
-                    Act::Play => return Some(Go::Play(d.item.id.clone(), None)),
-                    Act::Restart => return Some(Go::Play(d.item.id.clone(), Some(0.0))),
+                    Act::Play => return Some(Go::Play(d.item.id.clone(), None, d.source())),
+                    Act::Restart => return Some(Go::Play(d.item.id.clone(), Some(0.0), d.source())),
+                    Act::Version => d.version = (d.version + 1) % d.item.media_sources.len().max(1),
                     Act::List => {
                         let on = !d.item.user_data.is_favorite;
                         d.item.user_data.is_favorite = on;
@@ -1072,7 +1177,7 @@ fn details_key(d: &mut Details, i: &In, api: &Api, saving: &mut Vec<Load<Value>>
                 }
             }
             Zone::Seasons => d.zone = Zone::Episodes,
-            Zone::Episodes => return Some(Go::Play(d.episodes.as_ref()?.ok()?.get(d.ep)?.id.clone(), None)),
+            Zone::Episodes => return Some(Go::Play(d.episodes.as_ref()?.ok()?.get(d.ep)?.id.clone(), None, None)),
             Zone::Similar => return Some(Go::Open(d.similar.ok()?.get(d.sim)?.clone())),
         },
         _ => {}
@@ -1263,7 +1368,7 @@ fn draw_nav(ui: &mut Ui, b: &Browse, cfg: &Config) {
         let extra = if t == Tab::Search { 34.0 } else { 0.0 };
         widths.push(ui.layout(s, 26.0, Semi, ink(), 300.0, 1).size().x + 48.0 + extra);
     }
-    let mut x = ui.w / 2.0 - (widths.iter().sum::<f32>() + 4.0 * 10.0) / 2.0;
+    let mut x = ui.w / 2.0 - (widths.iter().sum::<f32>() + (TABS.len() - 1) as f32 * 10.0) / 2.0;
     for ((t, s), w) in TABS.into_iter().zip(widths) {
         let sel = ui.ease(("nav", s), (t == b.tab) as u8 as f32, 18.0);
         let foc = ui.ease(("navf", s), (t == b.tab && b.in_nav) as u8 as f32, 18.0);
@@ -1292,9 +1397,13 @@ fn message(ui: &mut Ui, head: &str, sub: &str) {
 fn draw_browse(ui: &mut Ui, b: &mut Browse, api: &Api, cfg: &Config) {
     match b.tab {
         Tab::Home => draw_home(ui, b, api),
-        Tab::Movies | Tab::Shows => {
+        Tab::Movies | Tab::Shows | Tab::Collections => {
             let active = !b.in_nav;
-            let g = if b.tab == Tab::Movies { &mut b.movies } else { &mut b.shows };
+            let g = match b.tab {
+                Tab::Movies => &mut b.movies,
+                Tab::Shows => &mut b.shows,
+                _ => &mut b.sets,
+            };
             draw_grid(ui, g, api, active);
         }
         Tab::Search => draw_search(ui, b, api),
@@ -1331,26 +1440,44 @@ fn draw_settings(ui: &mut Ui, b: &mut Browse, api: &Api, cfg: &Config) {
     };
     let at = if b.in_nav { usize::MAX } else { b.set_at };
     let test = if b.testing.is_some() { "Playing…" } else { "" };
+    let quality = match QUALITIES.iter().find(|q| q.1 == cfg.max_bitrate) {
+        Some((n, b)) if *b > 0 => format!("Up to {n}"),
+        _ => "Original file".into(),
+    };
+    let ask = match cfg.ask_after {
+        0 => "Never".into(),
+        1 => "After 1 episode".into(),
+        n => format!("After {n} episodes"),
+    };
     let rows = [
         ("Sound output", out),
         ("Speakers", if cfg.stereo { "Stereo" } else { "Automatic, surround if available" }),
         ("Play test sound", test),
+        ("Streaming quality", quality.as_str()),
+        ("Intros and recaps", if cfg.auto_skip { "Skip automatically" } else { "Show a Skip button" }),
+        ("Ask if still watching", ask.as_str()),
         ("Theme", if cfg.light { "Light" } else { "Dark" }),
         ("Sign out", cfg.user.name.as_str()),
         ("Use another server", api.base.as_str()),
         ("Exit Couchfin", ""),
     ];
     ui.text(pos2(x, 132.0), 0.0, "Settings", 46.0, Heavy, ink());
-    for (i, (a, s)) in rows.into_iter().enumerate() {
-        // A gap sets the account rows apart from the preferences.
-        let y = 212.0 + i as f32 * 92.0 + if i > 3 { 26.0 } else { 0.0 };
-        list_row(ui, "set", i, at, x, y, w, a, s);
-    }
+    let (top, pitch) = (212.0, 92.0);
+    let view = egui::Rect::from_min_max(pos2(x - 14.0, top - 8.0), pos2(x + w + 14.0, ui.h - 96.0));
+    let max = rows.len() as f32 * pitch + 26.0 - view.height();
+    let scroll = ui.ease("set-scroll", ((b.set_at as f32 - 4.0) * pitch).clamp(0.0, max), 14.0);
+    ui.clip(view, |ui| {
+        for (i, (a, s)) in rows.into_iter().enumerate() {
+            // A gap sets the account rows apart from the preferences.
+            let y = top + i as f32 * pitch + if i > 6 { 26.0 } else { 0.0 } - scroll;
+            list_row(ui, "set", i, at, x, y, w, a, s);
+        }
+    });
     let v = format!("Couchfin {}", env!("CARGO_PKG_VERSION"));
-    ui.text(pos2(x, 900.0), 0.0, &v, 22.0, Regular, faint());
+    ui.text(pos2(MARGIN, ui.h - 58.0), 0.0, &v, 22.0, Regular, faint());
     match &b.heard {
-        Some(Ok(s)) => _ = ui.text(pos2(x + w, 898.0), 1.0, s, 25.0, Semi, ink()),
-        Some(Err(s)) => _ = ui.text(pos2(x + w, 898.0), 1.0, s, 25.0, Semi, ACCENT),
+        Some(Ok(s)) => _ = ui.text(pos2(x + w, 150.0), 1.0, s, 25.0, Semi, ink()),
+        Some(Err(s)) => _ = ui.text(pos2(x + w, 150.0), 1.0, s, 25.0, Semi, ACCENT),
         None => {}
     }
     ui.hints(&[(Glyph::A, "Change"), (Glyph::B, "Back")]);
@@ -1478,19 +1605,41 @@ fn draw_posters(ui: &mut Ui, api: &Api, k: &str, items: &[Item], at: usize, acti
 
 fn draw_grid(ui: &mut Ui, g: &mut Grid, api: &Api, active: bool) {
     ui.backdrop(None, 0.0);
-    let head = if g.kind == "Movie" { "Movies" } else { "Shows" };
+    let head = match g.kind {
+        "Movie" => "Movies",
+        "Series" => "Shows",
+        _ => "Collections",
+    };
     let w = ui.text(pos2(MARGIN, 132.0), 0.0, head, 46.0, Heavy, ink());
     if let Some(t) = g.total {
         ui.text(pos2(MARGIN + w + 20.0, 152.0), 0.0, &t.to_string(), 26.0, Regular, faint());
     }
-    ui.text(pos2(ui.w - MARGIN, 148.0), 1.0, &format!("Sorted by: {}", SORTS[g.sort].1), 25.0, Regular, dim());
+    ui.text(pos2(ui.w - MARGIN, 148.0), 1.0, &g.summary(), 25.0, Regular, dim());
+    draw_grid_body(ui, g, api, active && g.sheet.is_none());
+    let s = ui.ease_from(("grid-sheet", g.kind), 0.0, g.sheet.is_some() as u8 as f32, 14.0);
+    if let Some(sheet) = &g.sheet {
+        ui.fill(rect(0.0, 0.0, ui.w, ui.h), 0.0, alpha(paper(), 0.55 * s));
+        ui.fill(rect(0.0, ui.h - 650.0, ui.w, 650.0), 0.0, alpha(panel(), s));
+        ui.with_alpha(s, |ui| sheet.draw(ui));
+    }
+}
+fn draw_grid_body(ui: &mut Ui, g: &Grid, api: &Api, active: bool) {
     if g.items.is_empty() {
         match (&g.error, g.total) {
             (Some(e), _) => {
                 message(ui, "Can't load this library", e);
                 ui.hints(&[(Glyph::A, "Try again")]);
             }
-            (_, Some(_)) => message(ui, "Nothing here yet", "Titles you add to Jellyfin will appear here."),
+            (_, Some(_)) => {
+                if g.show > 0 || !g.genre.is_empty() {
+                    message(ui, "Nothing matches", "Press X to choose other filters.");
+                } else if g.kind == "BoxSet" {
+                    message(ui, "No collections yet", "Group films into a collection in Jellyfin and it will appear here.");
+                } else {
+                    message(ui, "Nothing here yet", "Titles you add to Jellyfin will appear here.");
+                }
+                ui.hints(&[(Glyph::X, "Sort and filter"), (Glyph::Shoulders, "Switch tab")]);
+            }
             _ => ui.spinner(pos2(ui.w / 2.0, ui.h / 2.0), 36.0),
         }
         return;
@@ -1498,7 +1647,7 @@ fn draw_grid(ui: &mut Ui, g: &mut Grid, api: &Api, active: bool) {
     let w = ui.w - MARGIN * 2.0;
     draw_posters(ui, api, g.kind, &g.items, g.at, active, MARGIN, 220.0, w, COLS);
     ui.grad_v(rect(0.0, ui.h - 110.0, ui.w, 110.0), Color32::TRANSPARENT, paper());
-    ui.hints(&[(Glyph::A, "Open"), (Glyph::X, "Change sorting"), (Glyph::Shoulders, "Switch tab")]);
+    ui.hints(&[(Glyph::A, "Open"), (Glyph::X, "Sort and filter"), (Glyph::Shoulders, "Switch tab")]);
 }
 
 fn draw_search(ui: &mut Ui, b: &mut Browse, api: &Api) {
@@ -1537,10 +1686,11 @@ fn draw_details(ui: &mut Ui, d: &mut Details, api: &Api) {
     let y_buttons = 560.0;
     let y_seasons = 690.0;
     let y_eps = if zones.contains(&Zone::Seasons) { 778.0 } else { 700.0 };
-    let y_sim = if series { y_eps + 480.0 } else { 800.0 };
+    let y_sim = if series { y_eps + 480.0 } else if i.is_set() { 690.0 } else { 800.0 };
     let want = match zone {
         Zone::Buttons => 0.0,
         Zone::Seasons | Zone::Episodes => y_seasons - 330.0,
+        Zone::Similar if i.is_set() => 0.0,
         Zone::Similar => y_sim - 560.0,
     };
     let off = ui.ease(("page", i.id.as_str()), want, 11.0);
@@ -1593,7 +1743,7 @@ fn draw_details(ui: &mut Ui, d: &mut Details, api: &Api) {
         }
     }
     if let Some(sim) = d.similar.ok().filter(|s| !s.is_empty()) {
-        ui.text(pos2(MARGIN, y(y_sim)), 0.0, "More Like This", 30.0, Heavy, if zone == Zone::Similar { ink() } else { dim() });
+        ui.text(pos2(MARGIN, y(y_sim)), 0.0, if i.is_set() { "In This Collection" } else { "More Like This" }, 30.0, Heavy, if zone == Zone::Similar { ink() } else { dim() });
         draw_cards(ui, api, sim, ("sim", i.id.as_str()), d.sim, zone == Zone::Similar, y(y_sim) + 54.0);
     }
     if zone == Zone::Episodes {

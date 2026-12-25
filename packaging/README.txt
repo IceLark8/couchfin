@@ -13,13 +13,14 @@ CONTROLS
   A            choose, play/pause         Keyboard: Enter
   B            back                       Esc
   LB / RB      switch tab or season       Page Up / Page Down
-  X            sort, watched on/off       X
+  X            sort and filter, watched   X
   In the player:
     Left/Right   preview strip, A plays from there, B cancels
     LB / RB      10 seconds back / forward
     LT / RT      one minute back / forward
     X            skip intro, or next episode
     Y            audio and subtitles      Y
+    Options (on screen) has speed, picture, quality, versions and chapters
     Menu         play/pause               Tab or Space
   F11 leaves or enters full screen. Ctrl+Q quits.
 
@@ -31,6 +32,17 @@ SOUND
 SKIP INTRO
   Appears when the server marks intros (Jellyfin's Intro Skipper plugin does) or
   when the file has a chapter named Intro, Opening or similar.
+
+  Settings > Intros and recaps can skip them without asking.
+
+SLOW CONNECTION
+  Settings > Streaming quality has the server convert anything larger. Original
+  plays the file as it is and is best at home.
+
+SUBTITLES
+  Under Y: Fix timing shifts them while the film plays. Find online searches
+  through the server, which needs a subtitle plugin such as Open Subtitles and an
+  account that may manage subtitles.
 
 OPTIONS
   couchfin --windowed --server http://192.168.1.20:8096

@@ -1,9 +1,10 @@
 //! Playback screen: video underneath, couch-style controls on top.
-use crate::api::{Api, Item, PlayPlan, Report, Segment, TICKS, Trickplay};
+use crate::api::{Api, Item, PlayOpts, PlayPlan, RemoteSub, Report, Segment, Stream, TICKS, Trickplay};
 use crate::config::Config;
 use crate::input::{In, Key};
 use crate::load::Load;
 use crate::mpv::{Ev, Mpv};
+use crate::sheet::{Col, Kind, Row, Sheet};
 use crate::ui::*;
 use anyhow::Result;
 use egui::{Color32, Rect, pos2, vec2};
@@ -11,6 +12,25 @@ use serde_json::Value;
 
 const CLEAR: Color32 = Color32::TRANSPARENT;
 const SIZES: [(&str, f32); 4] = [("Small", 0.8), ("Medium", 1.0), ("Large", 1.3), ("Extra large", 1.6)];
+const SPEEDS: [&str; 7] = ["0.5", "0.75", "1", "1.25", "1.5", "1.75", "2"];
+/// Label, crop to fill, keep proportions, extra zoom (as a power of two).
+const PICTURES: [(&str, &str, &str, &str); 4] = [
+    ("Whole picture", "0", "yes", "0"),
+    ("Fill the screen", "1", "yes", "0"),
+    ("Zoom in", "0", "yes", "0.415"),
+    ("Stretch", "0", "no", "0"),
+];
+pub const QUALITIES: [(&str, u64); 7] = [
+    ("Original", 0),
+    ("20 Mbps", 20_000_000),
+    ("10 Mbps", 10_000_000),
+    ("6 Mbps", 6_000_000),
+    ("4 Mbps", 4_000_000),
+    ("2 Mbps", 2_000_000),
+    ("1 Mbps", 1_000_000),
+];
+/// Languages offered for the online subtitle search.
+const FIND_LANGS: [&str; 10] = ["eng", "ukr", "pol", "ger", "fre", "spa", "ita", "por", "cze", "jpn"];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Btn {
@@ -21,19 +41,15 @@ enum Btn {
     Next,
     Episodes,
     Tracks,
+    Options,
 }
-#[derive(Clone, Debug, PartialEq)]
-struct Track {
-    id: String,
-    label: String,
-    lang: String,
-}
-struct Tracks {
-    /// Audio, subtitles, sound outputs.
-    lists: [Vec<Track>; 3],
-    chosen: [usize; 3],
-    col: usize,
-    row: [usize; 4],
+/// Looking for subtitles online.
+struct Find {
+    lang: usize,
+    list: Load<Vec<RemoteSub>>,
+    at: usize,
+    getting: Option<Load<(Vec<Stream>, i64)>>,
+    error: Option<String>,
 }
 struct Episodes {
     list: Load<Vec<Item>>,
@@ -67,7 +83,21 @@ pub struct Player {
     idle: f64,
     paused_for: f64,
     scrub: Option<Scrub>,
-    tracks: Option<Tracks>,
+    sheet: Option<Sheet>,
+    find: Option<Find>,
+    /// Shifting subtitles while the film goes on.
+    timing: bool,
+    sub_delay: f64,
+    opts: PlayOpts,
+    picture: usize,
+    /// When the server converts, mpv does not know the file's own tracks.
+    server_sub: Option<i64>,
+    /// End of the last segment skipped without asking, and the way back.
+    auto_skipped: f64,
+    undo: Option<(f64, f64)>,
+    /// Episodes started since anyone last touched the controller.
+    alone: u32,
+    asking: bool,
     episodes: Option<Episodes>,
     last_report: f64,
     last_poll: f64,
@@ -86,25 +116,25 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn new(api: Api, cfg: &Config, id: String, start_at: Option<f64>) -> Result<Self> {
+    pub fn new(api: Api, cfg: &Config, id: String, start_at: Option<f64>, source: Option<String>) -> Result<Self> {
         let mpv = Mpv::new()?;
-        if !cfg.audio_lang.is_empty() {
-            mpv.set("alang", &cfg.audio_lang);
-        }
-        match cfg.sub_lang.as_str() {
-            "" => {}
-            "no" => mpv.set("sid", "no"),
-            l => mpv.set("slang", l),
-        }
+        let opts = PlayOpts {
+            source,
+            max_bitrate: cfg.max_bitrate,
+            audio: None,
+            audio_lang: cfg.audio_lang.clone(),
+            sub_lang: cfg.sub_lang.clone(),
+        };
         mpv.set("audio-device", &cfg.audio_device);
         mpv.set("audio-channels", cfg.channels());
         mpv.set("sub-scale", &cfg.sub_scale.to_string());
         // `append` takes one header literally, so commas inside it are safe.
         mpv.command(&["change-list", "http-header-fields", "append", &format!("Authorization: {}", api.auth())])?;
-        let a = api.clone();
+        let (a, o) = (api.clone(), opts.clone());
         Ok(Self {
             mpv,
-            plan: Load::start(move || a.plan(&id)),
+            plan: Load::start(move || a.plan(&id, &o)),
+            opts,
             api,
             start_at,
             loaded: false,
@@ -120,7 +150,16 @@ impl Player {
             idle: 0.0,
             paused_for: 0.0,
             scrub: None,
-            tracks: None,
+            sheet: None,
+            find: None,
+            timing: false,
+            sub_delay: 0.0,
+            picture: 0,
+            server_sub: None,
+            auto_skipped: -1.0,
+            undo: None,
+            alone: 0,
+            asking: false,
             episodes: None,
             last_report: 0.0,
             last_poll: 0.0,
@@ -157,15 +196,44 @@ impl Player {
         self.started = false;
         Out::Exit(l)
     }
+    /// Go on to another title.
     fn switch(&mut self, id: String) {
+        (self.opts.source, self.opts.audio) = (None, None);
+        self.sub_delay = 0.0;
+        self.open(id, None);
+    }
+    /// The same title from the same spot, after a choice only the server can carry out.
+    fn reopen(&mut self) {
+        if let Some(id) = self.plan.ok().map(|p| p.item.id.clone()) {
+            self.open(id, Some(self.pos));
+        }
+    }
+    /// The next episode, unless nobody seems to be watching any more.
+    fn advance(&mut self, id: String, ask_after: u32) {
+        if ask_after > 0 && self.alone >= ask_after {
+            self.asking = true;
+            self.controls = false;
+            self.countdown = None;
+            self.set_pause(true);
+            return;
+        }
+        self.alone += 1;
+        self.switch(id);
+    }
+    fn next_id(&self) -> Option<String> {
+        self.plan.ok()?.next.as_ref().map(|n| n.id.clone())
+    }
+    fn open(&mut self, id: String, start_at: Option<f64>) {
         self.report(Report::Stop);
         let _ = self.mpv.command(&["stop"]);
-        let a = self.api.clone();
-        self.plan = Load::start(move || a.plan(&id));
+        let (a, o) = (self.api.clone(), self.opts.clone());
+        self.plan = Load::start(move || a.plan(&id, &o));
         (self.loaded, self.started, self.paused) = (false, false, false);
         (self.pos, self.dur) = (0.0, 0.0);
-        (self.tracks, self.episodes, self.scrub, self.countdown) = (None, None, None, None);
-        self.start_at = None;
+        (self.sheet, self.episodes, self.scrub, self.countdown) = (None, None, None, None);
+        (self.find, self.timing, self.asking, self.server_sub, self.undo) = (None, false, false, None, None);
+        self.auto_skipped = -1.0;
+        self.start_at = start_at;
         self.credits_dismissed = false;
         self.skipped_until = -1.0;
         self.error = None;
@@ -203,6 +271,7 @@ impl Player {
             }
         }
         v.push(Btn::Tracks);
+        v.push(Btn::Options);
         v
     }
     /// Intro, recap and similar segments that offer a skip button right now.
@@ -248,6 +317,13 @@ impl Player {
                 self.pos = start;
                 self.mpv.set("start", &format!("{start:.3}"));
                 self.mpv.set("force-media-title", &p.item.name);
+                // Track numbers differ between files; languages do not.
+                self.mpv.set("aid", "auto");
+                self.mpv.set("alang", &self.opts.audio_lang);
+                let off = self.opts.sub_lang == "no";
+                self.mpv.set("sid", if off || p.converted { "no" } else { "auto" });
+                self.mpv.set("slang", if off { "" } else { &self.opts.sub_lang });
+                self.mpv.set("sub-delay", &format!("{:.1}", self.sub_delay));
                 let url = self.api.stream_url(p);
                 if let Err(e) = self.mpv.command(&["loadfile", &url]) {
                     self.error = Some(e.to_string());
@@ -264,18 +340,15 @@ impl Player {
                     self.idle = 0.0;
                     self.sub_pref_until = self.clock + 10.0;
                     self.sound_check = self.clock + 3.0;
-                    let chapters: Vec<(f64, String)> = self
-                        .mpv
-                        .json("chapter-list")
-                        .iter()
-                        .map(|c| (c["time"].as_f64().unwrap_or(0.0), c["title"].as_str().unwrap_or("").to_string()))
-                        .collect();
+                    let chapters = self.chapters();
                     let dur = self.mpv.get_f64("duration").unwrap_or(self.dur);
                     // The server knows best; named chapters fill in when it says nothing.
                     if let Some(p) = self.plan.ok_mut().filter(|p| p.segments.is_empty()) {
                         p.segments = from_chapters(&chapters, dur);
                     }
-                    if let Some(p) = self.plan.ok() {
+                    if self.plan.ok().is_some_and(|p| p.converted) {
+                        self.first_server_sub();
+                    } else if let Some(p) = self.plan.ok() {
                         for s in p.source.media_streams.iter().filter(|s| s.kind == "Subtitle" && s.is_external) {
                             self.mpv.command_async(&[
                                 "sub-add",
@@ -290,8 +363,8 @@ impl Player {
                 }
                 Ev::Eof | Ev::EofSilent => {
                     self.pos = self.dur;
-                    match self.plan.ok().and_then(|p| p.next.as_ref()).map(|n| n.id.clone()) {
-                        Some(id) => self.switch(id),
+                    match self.next_id() {
+                        Some(id) => self.advance(id, cfg.ask_after),
                         None => return self.exit(),
                     }
                 }
@@ -312,7 +385,7 @@ impl Player {
                 && let Some(p) = self.mpv.get_f64("time-pos") {
                     self.pos = p;
                 }
-            if self.clock < self.sub_pref_until {
+            if self.clock < self.sub_pref_until && self.plan.ok().is_some_and(|p| !p.converted) {
                 self.apply_sub_pref(cfg);
             }
         }
@@ -324,10 +397,17 @@ impl Player {
             self.notice = None;
             crate::load::mark_dirty();
         }
+        self.poll_find();
+        if self.undo.is_some_and(|u| u.1 < self.clock) {
+            self.undo = None;
+        }
         if self.started && self.clock - self.last_report > 10.0 {
             self.report(Report::Progress);
         }
 
+        if !inputs.is_empty() {
+            self.alone = 0;
+        }
         for i in inputs {
             if let Some(o) = self.key(i, cfg) {
                 return o;
@@ -338,13 +418,25 @@ impl Player {
         if self.paused {
             self.paused_for += dt as f64;
         }
-        let busy = self.paused || self.scrub.is_some() || self.tracks.is_some() || self.episodes.is_some();
+        let panel = self.sheet.is_some() || self.episodes.is_some() || self.find.is_some();
+        let busy = self.paused || self.scrub.is_some() || panel || self.timing || self.asking;
+        if cfg.auto_skip && !busy && self.loaded && !self.buffering && self.clock > self.settled
+            && let Some((what, end)) = self.skippable().filter(|s| matches!(s.0, "Skip Intro" | "Skip Recap"))
+            && end > self.auto_skipped
+        {
+            self.auto_skipped = end;
+            self.undo = Some((self.pos, self.clock + 6.0));
+            let what = if what == "Skip Intro" { "Intro" } else { "Recap" };
+            self.notice = Some((format!("{what} skipped. Press X to go back."), self.clock + 6.0));
+            self.skipped_until = end;
+            self.seek(end);
+        }
         if self.controls && !busy && self.loaded && self.idle > 4.0 {
             self.controls = false;
         }
         // Keep subtitles clear of whatever is on screen, so they stay readable
         // while choosing a language or size.
-        let sub_pos = if self.tracks.is_some() || self.episodes.is_some() {
+        let sub_pos = if panel {
             "38"
         } else if self.scrub.is_some() {
             "50"
@@ -363,8 +455,8 @@ impl Player {
             _ => None,
         };
         if self.countdown.is_some_and(|c| c <= 0.0)
-            && let Some(id) = self.plan.ok().and_then(|p| p.next.as_ref()).map(|n| n.id.clone()) {
-                self.switch(id);
+            && let Some(id) = self.next_id() {
+                self.advance(id, cfg.ask_after);
             }
         Out::Stay
     }
@@ -400,8 +492,28 @@ impl Player {
         if self.error.is_some() || !self.loaded {
             return (k.0 == Key::B || (k.0 == Key::A && self.error.is_some())).then(|| self.exit());
         }
-        if self.tracks.is_some() {
-            self.tracks_key(k.0, cfg);
+        if self.asking {
+            match (k.0, self.next_id()) {
+                (Key::A, Some(id)) => self.switch(id),
+                (Key::B, _) => return Some(self.exit()),
+                _ => {}
+            }
+            return None;
+        }
+        if self.timing {
+            self.timing_key(k.0);
+            return None;
+        }
+        if self.find.is_some() {
+            self.find_key(k.0, cfg);
+            return None;
+        }
+        if let Some(s) = &mut self.sheet {
+            if matches!(k.0, Key::B | Key::Y) {
+                self.sheet = None;
+            } else if let Some((kind, row)) = s.key(k.0) {
+                self.choose(kind, row, cfg);
+            }
             return None;
         }
         if self.episodes.is_some() {
@@ -427,7 +539,13 @@ impl Player {
                 return None;
             }
             Key::X => {
-                self.skip();
+                if let Some((back, _)) = self.undo.take() {
+                    self.notice = None;
+                    self.skipped_until = -1.0;
+                    self.seek(back);
+                } else {
+                    self.skip();
+                }
                 return None;
             }
             _ => {}
@@ -476,6 +594,7 @@ impl Player {
                 }
                 Btn::Episodes => self.open_episodes(),
                 Btn::Tracks => self.open_tracks(cfg),
+                Btn::Options => self.open_options(),
             },
             _ => {}
         }
@@ -499,7 +618,7 @@ impl Player {
             self.skipped_until = end;
             self.seek(end);
         } else if self.credits().is_some()
-            && let Some(id) = self.plan.ok().and_then(|p| p.next.as_ref()).map(|n| n.id.clone()) {
+            && let Some(id) = self.next_id() {
                 self.switch(id);
             }
     }
@@ -573,10 +692,21 @@ impl Player {
             None
         }
     }
-    fn read_tracks(&self, kind: &str) -> (Vec<Track>, usize) {
+    fn read_tracks(&self, kind: &str) -> (Vec<Row>, usize) {
         let (mut v, mut sel) = (vec![], 0);
         if kind == "sub" {
-            v.push(Track { id: "no".into(), label: "Off".into(), lang: "no".into() });
+            v.push(Row { id: "no".into(), label: "Off".into(), lang: "no".into() });
+        }
+        if let Some(p) = self.plan.ok().filter(|p| p.converted) {
+            let want = if kind == "sub" { "Subtitle" } else { "Audio" };
+            for t in p.source.media_streams.iter().filter(|t| t.kind == want) {
+                if Some(t.index) == (if kind == "sub" { self.server_sub } else { p.audio }) {
+                    sel = v.len();
+                }
+                let label = t.display_title.clone().unwrap_or_else(|| format!("Track {}", t.index));
+                v.push(Row { id: t.index.to_string(), label, lang: t.language.clone().unwrap_or_default() });
+            }
+            return (v, sel);
         }
         let n = self.mpv.get_f64("track-list/count").unwrap_or(0.0) as usize;
         for i in 0..n {
@@ -602,7 +732,7 @@ impl Player {
             if g("selected").as_deref() == Some("yes") {
                 sel = v.len();
             }
-            v.push(Track { id: g("id").unwrap_or_default(), label, lang });
+            v.push(Row { id: g("id").unwrap_or_default(), label, lang });
         }
         (v, sel)
     }
@@ -616,37 +746,111 @@ impl Player {
             self.mpv.set("sid", &t.id);
         }
     }
+    /// With a converted stream, subtitles come as separate files, fetched when
+    /// chosen: having the server extract all of them would take minutes.
+    fn show_server_sub(&mut self, index: Option<i64>) {
+        self.server_sub = index;
+        let Some(p) = self.plan.ok() else { return };
+        match index.and_then(|i| p.source.media_streams.iter().find(|s| s.index == i)) {
+            Some(s) => self.mpv.command_async(&[
+                "sub-add",
+                &self.api.subtitle_url(p, s),
+                "cached",
+                s.display_title.as_deref().unwrap_or("Subtitles"),
+                s.language.as_deref().unwrap_or(""),
+            ]),
+            None => self.mpv.set("sid", "no"),
+        }
+    }
+    fn first_server_sub(&mut self) {
+        let Some(p) = self.plan.ok() else { return };
+        let want = self.opts.sub_lang.as_str();
+        let mut subs = p.source.media_streams.iter().filter(|s| s.kind == "Subtitle");
+        let i = match want {
+            "no" => None,
+            "" => subs.find(|s| s.is_default || s.is_forced),
+            l => subs.find(|s| s.language.as_deref() == Some(l)),
+        };
+        if let Some(i) = i.map(|s| s.index) {
+            self.show_server_sub(Some(i));
+        }
+    }
     fn open_tracks(&mut self, cfg: &Config) {
-        let ((a, ai), (s, si)) = (self.read_tracks("audio"), self.read_tracks("sub"));
-        let size = SIZES.iter().position(|s| (s.1 - cfg.sub_scale).abs() < 0.05).unwrap_or(1);
-        let o: Vec<Track> = self
-            .mpv
-            .audio_devices()
-            .into_iter()
-            .map(|(id, label)| Track { id, label, lang: String::new() })
-            .collect();
+        let ((a, ai), (mut s, si)) = (self.read_tracks("audio"), self.read_tracks("sub"));
+        s.push(Row::new("find", "Find online…"));
+        let size = SIZES.iter().position(|s| (s.1 - cfg.sub_scale).abs() < 0.05);
+        let mut style: Vec<Row> = SIZES.iter().map(|s| Row::new("", s.0)).collect();
+        style.push(Row::new("", "Fix timing…"));
+        let o: Vec<Row> = self.mpv.audio_devices().into_iter().map(|(id, label)| Row::new(id, label)).collect();
         let oi = o.iter().position(|t| t.id == cfg.audio_device).unwrap_or(0);
         self.notice = None;
-        self.tracks = Some(Tracks { lists: [a, s, o], chosen: [ai, si, oi], col: 0, row: [ai, si, oi, size] });
+        self.sheet = Some(Sheet::new(vec![
+            Col::new(Kind::Audio, "Audio", 430.0, a, Some(ai)),
+            Col::new(Kind::Subs, "Subtitles", 440.0, s, Some(si)),
+            Col::new(Kind::SubStyle, "Subtitle size", 300.0, style, size),
+            Col::new(Kind::Output, "Sound output", 500.0, o, Some(oi)),
+        ]));
         self.show();
     }
-    fn tracks_key(&mut self, k: Key, cfg: &mut Config) {
-        let Some(t) = &mut self.tracks else { return };
-        let len = [t.lists[0].len(), t.lists[1].len(), t.lists[2].len(), SIZES.len()];
-        match k {
-            Key::B | Key::Y => self.tracks = None,
-            Key::Left => t.col = t.col.saturating_sub(1),
-            Key::Right => t.col = (t.col + 1).min(3),
-            Key::Up => t.row[t.col] = t.row[t.col].saturating_sub(1),
-            Key::Down => t.row[t.col] = (t.row[t.col] + 1).min(len[t.col].saturating_sub(1)),
-            Key::A if t.col == 3 => {
-                cfg.sub_scale = SIZES[t.row[3]].1;
+    fn open_options(&mut self) {
+        let Some(p) = self.plan.ok() else { return };
+        let speed = self.mpv.get_f64("speed").unwrap_or(1.0);
+        let speeds = SPEEDS.iter().map(|s| Row::new(*s, if *s == "1" { "Normal".into() } else { format!("{s}x") })).collect();
+        let si = SPEEDS.iter().position(|s| s.parse::<f64>().is_ok_and(|v| (v - speed).abs() < 0.01));
+        let pictures = PICTURES.iter().map(|p| Row::new("", p.0)).collect();
+        let q = QUALITIES.iter().map(|q| Row::new("", q.0)).collect();
+        let qi = QUALITIES.iter().position(|q| q.1 == self.opts.max_bitrate);
+        let mut cols = vec![
+            Col::new(Kind::Speed, "Speed", 220.0, speeds, si),
+            Col::new(Kind::Picture, "Picture", 310.0, pictures, Some(self.picture)),
+            Col::new(Kind::Quality, "Quality", 250.0, q, qi),
+        ];
+        if p.versions.len() > 1 {
+            let v = p.versions.iter().map(|(id, n)| Row::new(id, n)).collect();
+            let vi = p.versions.iter().position(|v| v.0 == p.source.id);
+            cols.push(Col::new(Kind::Version, "Version", 400.0, v, vi));
+        }
+        let marks = self.chapters();
+        if marks.len() > 1 {
+            let now = marks.iter().rposition(|c| c.0 <= self.pos + 0.5);
+            let rows = marks.iter().map(|(t, n)| Row::new(t.to_string(), format!("{}  {n}", clock(*t)))).collect();
+            cols.push(Col::new(Kind::Chapters, "Chapters", 440.0, rows, now));
+        }
+        self.notice = None;
+        self.sheet = Some(Sheet::new(cols));
+        self.show();
+    }
+    fn chapters(&self) -> Vec<(f64, String)> {
+        // A converted stream has lost them, but the server remembers.
+        let own = self.plan.ok().map(|p| &p.item.chapters).into_iter().flatten();
+        let mut v: Vec<(f64, String)> =
+            own.map(|c| (c.start_position_ticks as f64 / TICKS, c.name.clone().unwrap_or_default())).collect();
+        if v.is_empty() {
+            v = read_chapters(&self.mpv);
+        }
+        v
+    }
+    fn choose(&mut self, kind: Kind, row: usize, cfg: &mut Config) {
+        let Some(sheet) = &mut self.sheet else { return };
+        let col = &mut sheet.cols[sheet.col];
+        let picked = col.rows[row].clone();
+        let converted = self.plan.ok().is_some_and(|p| p.converted);
+        if !(picked.id == "find" || (kind == Kind::SubStyle && row >= SIZES.len())) {
+            col.chosen = Some(row);
+        }
+        match kind {
+            Kind::SubStyle if row >= SIZES.len() => {
+                self.sheet = None;
+                self.controls = false;
+                self.timing = true;
+            }
+            Kind::SubStyle => {
+                cfg.sub_scale = SIZES[row].1;
                 self.mpv.set("sub-scale", &cfg.sub_scale.to_string());
                 cfg.save();
             }
-            Key::A if t.col == 2 => {
-                t.chosen[2] = t.row[2];
-                cfg.audio_device = t.lists[2][t.row[2]].id.clone();
+            Kind::Output => {
+                cfg.audio_device = picked.id;
                 cfg.save();
                 let dead = self.mpv.get("current-ao").is_none();
                 self.mpv.set("audio-device", &cfg.audio_device);
@@ -657,21 +861,138 @@ impl Player {
                 }
                 self.sound_check = self.clock + 2.0;
             }
-            Key::A if len[t.col] > 0 => {
-                let c = t.col;
-                t.chosen[c] = t.row[c];
-                let tr = &t.lists[c][t.row[c]];
-                self.mpv.set(if c == 0 { "aid" } else { "sid" }, &tr.id);
-                if c == 0 {
-                    cfg.audio_lang = tr.lang.clone();
-                } else {
-                    cfg.sub_lang = tr.lang.clone();
-                    self.sub_pref_until = 0.0;
-                }
+            Kind::Audio => {
+                cfg.audio_lang = picked.lang.clone();
                 cfg.save();
+                self.opts.audio_lang = picked.lang;
+                if converted {
+                    self.opts.audio = picked.id.parse().ok();
+                    self.reopen();
+                } else {
+                    self.mpv.set("aid", &picked.id);
+                }
+            }
+            Kind::Subs if picked.id == "find" => {
+                self.sheet = None;
+                let last = [cfg.find_lang.as_str(), cfg.sub_lang.as_str()];
+                let lang = last.iter().find_map(|l| FIND_LANGS.iter().position(|f| f == l)).unwrap_or(0);
+                self.start_find(lang);
+            }
+            Kind::Subs => {
+                cfg.sub_lang = picked.lang.clone();
+                cfg.save();
+                self.opts.sub_lang = picked.lang;
+                self.sub_pref_until = 0.0;
+                if converted {
+                    self.show_server_sub(picked.id.parse().ok());
+                } else {
+                    self.mpv.set("sid", &picked.id);
+                }
+            }
+            Kind::Speed => self.mpv.set("speed", &picked.id),
+            Kind::Picture => {
+                self.picture = row;
+                let (_, crop, keep, zoom) = PICTURES[row];
+                self.mpv.set("panscan", crop);
+                self.mpv.set("keepaspect", keep);
+                self.mpv.set("video-zoom", zoom);
+            }
+            Kind::Quality => {
+                cfg.max_bitrate = QUALITIES[row].1;
+                cfg.save();
+                if self.opts.max_bitrate != cfg.max_bitrate {
+                    self.opts.max_bitrate = cfg.max_bitrate;
+                    self.opts.source = self.plan.ok().map(|p| p.source.id.clone());
+                    self.reopen();
+                }
+            }
+            Kind::Version => {
+                if self.plan.ok().is_some_and(|p| p.source.id != picked.id) {
+                    (self.opts.source, self.opts.audio) = (Some(picked.id), None);
+                    self.reopen();
+                }
+            }
+            Kind::Chapters => {
+                self.sheet = None;
+                self.seek(picked.id.parse().unwrap_or(0.0));
+            }
+            Kind::Sort | Kind::Show | Kind::Genre => {}
+        }
+    }
+    fn timing_key(&mut self, k: Key) {
+        let by = match k {
+            Key::Left => -0.1,
+            Key::Right => 0.1,
+            Key::LB => -1.0,
+            Key::RB => 1.0,
+            Key::X => -self.sub_delay,
+            Key::A | Key::B => {
+                self.timing = false;
+                return;
+            }
+            _ => return,
+        };
+        self.sub_delay = ((self.sub_delay + by) * 10.0).round().clamp(-3000.0, 3000.0) / 10.0;
+        self.mpv.set("sub-delay", &format!("{:.1}", self.sub_delay));
+    }
+
+    // ---- subtitles from the internet ----
+    fn start_find(&mut self, lang: usize) {
+        let Some(source) = self.plan.ok().map(|p| p.source.id.clone()) else { return };
+        let api = self.api.clone();
+        let list = Load::start(move || api.find_subs(&source, FIND_LANGS[lang]));
+        self.find = Some(Find { lang, list, at: 0, getting: None, error: None });
+    }
+    fn find_key(&mut self, k: Key, cfg: &mut Config) {
+        let Some(f) = &mut self.find else { return };
+        // Once asked for, let the server finish; only closing the panel is possible.
+        if f.getting.is_some() && k != Key::B {
+            return;
+        }
+        let n = f.list.ok().map_or(0, |l| l.len());
+        match k {
+            Key::B => self.find = None,
+            Key::Left | Key::Right => {
+                let to = if k == Key::Left { f.lang.saturating_sub(1) } else { (f.lang + 1).min(FIND_LANGS.len() - 1) };
+                if to != f.lang {
+                    cfg.find_lang = FIND_LANGS[to].into();
+                    cfg.save();
+                    self.start_find(to);
+                }
+            }
+            Key::Up => f.at = f.at.saturating_sub(1),
+            Key::Down => f.at = (f.at + 1).min(n.saturating_sub(1)),
+            Key::A if n > 0 => {
+                let Some(p) = self.plan.ok() else { return };
+                let known: Vec<String> = p.source.media_streams.iter().filter_map(|s| s.path.clone()).collect();
+                let (api, item, source) = (self.api.clone(), p.item.id.clone(), p.source.id.clone());
+                let sub = f.list.ok().unwrap()[f.at].id.clone();
+                f.error = None;
+                f.getting = Some(Load::start(move || api.get_sub(&item, &source, &sub, &known)));
             }
             _ => {}
         }
+    }
+    fn poll_find(&mut self) {
+        let Some(f) = &mut self.find else { return };
+        if f.list.poll() {
+            crate::load::mark_dirty();
+        }
+        if !f.getting.as_mut().is_some_and(|g| g.poll()) {
+            return;
+        }
+        let g = f.getting.take().unwrap();
+        let Some((streams, index)) = g.ok().cloned() else {
+            f.error = g.err().map(Into::into);
+            return;
+        };
+        self.find = None;
+        if let Some(p) = self.plan.ok_mut() {
+            p.source.media_streams = streams;
+        }
+        self.sub_pref_until = 0.0;
+        self.show_server_sub(Some(index));
+        self.notice = Some(("Subtitles added".into(), self.clock + 3.0));
     }
 
     // ---- episodes ----
@@ -722,11 +1043,11 @@ impl Player {
             ui.spinner(pos2(w / 2.0, h / 2.0), 38.0);
             return;
         }
-        let sheet = self.tracks.is_some() || self.episodes.is_some();
+        let sheet = self.sheet.is_some() || self.episodes.is_some() || self.find.is_some();
         let scrubbing = self.scrub.is_some();
         let c = ui.ease_from("ctl", 0.0, (self.controls && !sheet) as u8 as f32, 12.0);
         let s = ui.ease_from("sheet", 0.0, sheet as u8 as f32, 12.0);
-        let resting = self.paused && self.paused_for > 6.0 && !sheet && !scrubbing;
+        let resting = self.paused && self.paused_for > 6.0 && !sheet && !scrubbing && !self.asking && !self.timing;
         let r = ui.ease_from("rest", 0.0, resting as u8 as f32, 5.0);
 
         let shade = Color32::from_black_alpha;
@@ -754,7 +1075,7 @@ impl Player {
         if c > 0.0 && !scrubbing {
             ui.with_alpha(c, |ui| self.draw_buttons(ui));
         }
-        if !sheet && !scrubbing {
+        if !sheet && !scrubbing && !self.asking {
             self.draw_skip(ui, &plan, c);
         }
         if self.buffering && !scrubbing {
@@ -767,12 +1088,37 @@ impl Player {
             ui.p.galley(r.min + vec2(28.0, 16.0), g, WHITE);
         }
         ui.with_alpha(s, |ui| {
-            if self.tracks.is_some() {
-                self.draw_tracks(ui);
+            if let Some(s) = &self.sheet {
+                s.draw(ui);
+            } else if self.find.is_some() {
+                self.draw_find(ui);
             } else if self.episodes.is_some() {
                 self.draw_episodes(ui);
             }
         });
+        if self.timing {
+            let at = match self.sub_delay {
+                d if d > 0.04 => format!("Subtitles {d:.1} s later"),
+                d if d < -0.04 => format!("Subtitles {:.1} s earlier", -d),
+                _ => "Subtitles in their own time".into(),
+            };
+            let r = Rect::from_center_size(pos2(w / 2.0, 130.0), vec2(620.0, 100.0));
+            ui.fill(r, 16.0, Color32::from_rgba_unmultiplied(24, 24, 30, 240));
+            ui.text(pos2(r.left() + 40.0, r.center().y - 22.0), 0.0, "‹", 36.0, Heavy, WHITE);
+            ui.text(pos2(r.right() - 40.0, r.center().y - 22.0), 1.0, "›", 36.0, Heavy, WHITE);
+            ui.text(r.center() - vec2(0.0, 18.0), 0.5, &at, 29.0, Semi, WHITE);
+            ui.grad_v(rect(0.0, h - 110.0, w, 110.0), CLEAR, shade(220));
+            ui.hints(&[(Glyph::Shoulders, "One second"), (Glyph::X, "Reset"), (Glyph::A, "Done")]);
+        }
+        if self.asking {
+            ui.fill(rect(0.0, 0.0, w, h), 0.0, shade(225));
+            ui.text(pos2(w / 2.0, h * 0.36), 0.5, "Are you still watching?", 58.0, Heavy, WHITE);
+            if let Some(n) = &plan.next {
+                let s = format!("Next: {}", n.episode_label());
+                ui.text_max(pos2(w / 2.0, h * 0.36 + 88.0), 0.5, &s, 28.0, Regular, DIM, 1200.0);
+            }
+            ui.hints(&[(Glyph::A, "Keep watching"), (Glyph::B, "Stop")]);
+        }
     }
 
     fn title(&self, ui: &mut Ui, i: &Item, a: f32) {
@@ -816,7 +1162,7 @@ impl Player {
     fn draw_buttons(&self, ui: &mut Ui) {
         let btns = self.buttons();
         let y = ui.h - 104.0;
-        let split = btns.iter().position(|b| matches!(b, Btn::Next | Btn::Episodes | Btn::Tracks)).unwrap_or(0);
+        let split = btns.iter().position(|b| matches!(b, Btn::Next | Btn::Episodes | Btn::Tracks | Btn::Options)).unwrap_or(0);
         let on = |i: usize| (!self.on_bar && i == self.btn.min(btns.len() - 1)) as u8 as f32;
         let look = |b: Btn| match b {
             Btn::Play if self.paused => (Icon::Play, "Play"),
@@ -827,6 +1173,7 @@ impl Player {
             Btn::Next => (Icon::Next, "Next Episode"),
             Btn::Episodes => (Icon::Episodes, "Episodes"),
             Btn::Tracks => (Icon::Captions, "Audio & Subtitles"),
+            Btn::Options => (Icon::Options, "Options"),
         };
         let mut x = MARGIN + 28.0;
         for (i, b) in btns[..split].iter().enumerate() {
@@ -928,39 +1275,55 @@ impl Player {
             }
         }
     }
-    fn draw_tracks(&self, ui: &mut Ui) {
-        let Some(t) = &self.tracks else { return };
-        let top = ui.h - 600.0;
-        let cols = ["Audio", "Subtitles", "Sound output", "Subtitle size"];
-        let widths = [430.0, 430.0, 480.0, 280.0];
-        let mut x = MARGIN;
-        for c in 0..4 {
-            ui.text(pos2(x + 24.0, top), 0.0, cols[c], 34.0, Heavy, if t.col == c { WHITE } else { DIM });
-            let labels: Vec<&str> = match c {
-                3 => SIZES.iter().map(|s| s.0).collect(),
-                _ => t.lists[c].iter().map(|t| t.label.as_str()).collect(),
-            };
-            let view = rect(x - 12.0, top + 60.0, widths[c] + 24.0, 440.0);
-            let scroll = ui.ease(("trk", c), (t.row[c] as f32 - 4.0).max(0.0) * 66.0, 18.0);
-            let current = if c == 3 { None } else { Some(t.chosen[c]) };
-            ui.clip(view, |ui| {
-                for (i, l) in labels.iter().enumerate() {
-                    let r = rect(x, top + 68.0 + i as f32 * 66.0 - scroll, widths[c], 60.0);
-                    let on = ui.ease(("tr", c, i), (t.col == c && t.row[c] == i) as u8 as f32, 24.0);
-                    ui.fill(r, 10.0, Color32::from_white_alpha((on * 255.0) as u8));
-                    let fg = WHITE.lerp_to_gamma(BG, on);
-                    if current == Some(i) || (c == 3 && (self.sub_scale() - SIZES[i].1).abs() < 0.05) {
-                        ui.icon(Icon::Check, pos2(r.left() + 32.0, r.center().y), 24.0, fg);
+    fn draw_find(&self, ui: &mut Ui) {
+        let Some(f) = &self.find else { return };
+        let (top, w) = (ui.h - 600.0, 1300.0);
+        ui.text(pos2(MARGIN, top), 0.0, "Find subtitles", 38.0, Heavy, WHITE);
+        ui.text(pos2(MARGIN + w, top + 4.0), 1.0, &format!("‹  {}  ›", language(FIND_LANGS[f.lang])), 30.0, Semi, WHITE);
+        let say = |s: &str| {
+            ui.para(pos2(MARGIN, top + 90.0), s, 27.0, Regular, DIM, w, 3);
+        };
+        match (f.list.ok(), f.list.err()) {
+            (Some(l), _) if l.is_empty() => {
+                say("Nothing found in this language. If that is always so, the server may have no subtitle service set up.");
+            }
+            (Some(l), _) => {
+                let first = f.at.saturating_sub(4);
+                for (i, s) in l.iter().enumerate().skip(first).take(6) {
+                    let r = rect(MARGIN, top + 68.0 + (i - first) as f32 * 72.0, w, 64.0);
+                    let on = (i == f.at) as u8 as f32;
+                    ui.fill(r, 10.0, alpha(WHITE, on));
+                    let mut facts = vec![s.provider_name.clone().unwrap_or_default()];
+                    if s.is_hash_match == Some(true) {
+                        facts.insert(0, "Best match".into());
                     }
-                    ui.text_max(pos2(r.left() + 62.0, r.top() + 14.0), 0.0, l, 26.0, Semi, fg, widths[c] - 80.0);
+                    if s.hearing_impaired == Some(true) {
+                        facts.push("With sound descriptions".into());
+                    }
+                    if let Some(n) = s.download_count.filter(|n| *n > 0) {
+                        facts.push(format!("{n} downloads"));
+                    }
+                    facts.retain(|f| !f.is_empty());
+                    let fw = ui.text(
+                        pos2(r.right() - 24.0, r.top() + 19.0), 1.0, &facts.join("  ·  "), 22.0, Regular,
+                        if i == f.at { BG } else { DIM },
+                    );
+                    let name = s.name.as_deref().unwrap_or("Untitled");
+                    let fg = if i == f.at { BG } else { WHITE };
+                    ui.text_max(pos2(r.left() + 24.0, r.top() + 16.0), 0.0, name, 26.0, Semi, fg, w - fw - 80.0);
                 }
-            });
-            x += widths[c] + 36.0;
+            }
+            (_, Some(e)) => say(e),
+            _ => ui.spinner(pos2(MARGIN + w / 2.0, top + 220.0), 34.0),
         }
-        ui.hints(&[(Glyph::A, "Choose"), (Glyph::B, "Close")]);
-    }
-    fn sub_scale(&self) -> f32 {
-        self.mpv.get_f64("sub-scale").unwrap_or(1.0) as f32
+        if f.getting.is_some() {
+            ui.fill(rect(0.0, top + 60.0, ui.w, 450.0), 0.0, Color32::from_black_alpha(170));
+            ui.spinner(pos2(MARGIN + w / 2.0, top + 220.0), 34.0);
+        }
+        if let Some(e) = &f.error {
+            ui.text_max(pos2(MARGIN, ui.h - 58.0), 0.0, e, 24.0, Semi, ACCENT, 1000.0);
+        }
+        ui.hints(&[(Glyph::A, "Use"), (Glyph::B, "Close")]);
     }
     fn draw_episodes(&mut self, ui: &mut Ui) {
         let current = self.plan.ok().map(|p| p.item.id.clone()).unwrap_or_default();
@@ -1024,6 +1387,11 @@ pub fn episode_row(ui: &mut Ui, api: &Api, list: &[Item], at: usize, active: boo
         ui.text_max(pos2(r.left(), r.bottom() + 18.0), 0.0, &name, 26.0, Semi, c, cw - lw - 16.0);
         ui.para(pos2(r.left(), r.bottom() + 54.0), e.overview.as_deref().unwrap_or(""), 21.0, Regular, faint(), cw, 3);
     }
+}
+
+fn read_chapters(mpv: &Mpv) -> Vec<(f64, String)> {
+    let one = |c: &Value| (c["time"].as_f64().unwrap_or(0.0), c["title"].as_str().unwrap_or("").to_string());
+    mpv.json("chapter-list").iter().map(one).collect()
 }
 
 /// Many releases name their chapters; an "Opening" chapter is an intro to skip.

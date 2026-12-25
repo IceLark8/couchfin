@@ -90,6 +90,7 @@ pub enum Icon {
     Search,
     Restart,
     User,
+    Options,
 }
 
 enum Slot {
@@ -513,6 +514,12 @@ impl Ui {
                 self.line(vec![at(0.16, 0.12), at(0.28, 0.12)], w, c);
                 self.line(vec![at(-0.28, -0.08), at(-0.12, -0.08)], w, c);
                 self.line(vec![at(-0.02, -0.08), at(0.28, -0.08)], w, c);
+            }
+            Icon::Options => {
+                for (y, knob) in [(-0.3, 0.18), (0.0, -0.2), (0.3, 0.08)] {
+                    self.line(vec![at(-0.44, y), at(0.44, y)], w, c);
+                    self.p.circle_filled(at(knob, y), s * 0.12, c);
+                }
             }
             Icon::Plus => {
                 self.line(vec![at(-0.38, 0.0), at(0.38, 0.0)], w, c);

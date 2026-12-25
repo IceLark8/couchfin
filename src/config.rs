@@ -19,6 +19,14 @@ pub struct Config {
     /// Mix surround down to two speakers.
     pub stereo: bool,
     pub light: bool,
+    /// Bits per second the server may send; 0 plays the original file.
+    pub max_bitrate: u64,
+    /// Skip intros and recaps without asking.
+    pub auto_skip: bool,
+    /// Ask "Are you still watching?" after this many episodes left alone; 0 = never.
+    pub ask_after: u32,
+    /// Language last used to look for subtitles online.
+    pub find_lang: String,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -33,6 +41,10 @@ impl Default for Config {
             audio_device: "auto".into(),
             stereo: false,
             light: false,
+            max_bitrate: 0,
+            auto_skip: false,
+            ask_after: 3,
+            find_lang: String::new(),
         }
     }
 }

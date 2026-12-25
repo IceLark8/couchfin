@@ -37,6 +37,12 @@ pub struct Person {
 }
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
+pub struct Chapter {
+    pub name: Option<String>,
+    pub start_position_ticks: i64,
+}
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
 pub struct Item {
     pub id: String,
     pub name: String,
@@ -63,6 +69,8 @@ pub struct Item {
     pub child_count: Option<i32>,
     pub collection_type: Option<String>,
     pub user_data: UserData,
+    pub media_sources: Vec<Source>,
+    pub chapters: Vec<Chapter>,
     pub trickplay: Option<HashMap<String, BTreeMap<String, Trickplay>>>,
 }
 impl Item {
@@ -71,6 +79,10 @@ impl Item {
     }
     pub fn is_series(&self) -> bool {
         self.kind == "Series"
+    }
+    /// A collection, such as a film series.
+    pub fn is_set(&self) -> bool {
+        self.kind == "BoxSet"
     }
     pub fn duration(&self) -> f64 {
         self.run_time_ticks.unwrap_or(0) as f64 / TICKS
@@ -109,11 +121,20 @@ pub struct Stream {
     pub language: Option<String>,
     pub display_title: Option<String>,
     pub is_external: bool,
+    pub height: Option<u32>,
+    pub is_default: bool,
+    pub is_forced: bool,
+    pub path: Option<String>,
+    /// Where the server offers this subtitle as its own file.
+    pub delivery_url: Option<String>,
 }
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct Source {
     pub id: String,
+    pub name: Option<String>,
+    pub bitrate: Option<u64>,
+    pub transcoding_url: Option<String>,
     pub media_streams: Vec<Stream>,
 }
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -167,11 +188,53 @@ pub struct Found {
     pub name: String,
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct RemoteSub {
+    pub id: String,
+    pub name: Option<String>,
+    pub provider_name: Option<String>,
+    pub download_count: Option<i64>,
+    pub is_hash_match: Option<bool>,
+    pub hearing_impaired: Option<bool>,
+}
+
+/// How to play: which file, how much bandwidth, which sound track.
+#[derive(Clone, Debug, Default)]
+pub struct PlayOpts {
+    pub source: Option<String>,
+    /// 0 = the original file, whatever its size.
+    pub max_bitrate: u64,
+    pub audio: Option<i64>,
+    pub audio_lang: String,
+    pub sub_lang: String,
+}
+
+impl Source {
+    /// Tells the files of one title apart: "1080p", or "Extended, 1080p".
+    pub fn label(&self, title: &str) -> String {
+        let size = self.media_streams.iter().find(|s| s.kind == "Video").and_then(|s| s.height).map(|h| format!("{h}p"));
+        // The main file is usually named after the title, which says nothing here.
+        let name = self.name.as_deref().filter(|n| !n.is_empty() && !n.starts_with(title));
+        match (name, size) {
+            (Some(n), Some(s)) if !n.contains(&s) => format!("{n}, {s}"),
+            (Some(n), _) => n.into(),
+            (None, Some(s)) => s,
+            (None, None) => self.name.clone().unwrap_or_else(|| "Unnamed".into()),
+        }
+    }
+}
+
 /// Everything the player needs to start an item.
 #[derive(Clone, Debug, Default)]
 pub struct PlayPlan {
     pub item: Item,
     pub source: Source,
+    /// All files of this title, for choosing between them.
+    pub versions: Vec<(String, String)>,
+    /// The server converts the video; the sound track is then its choice, not mpv's.
+    pub converted: bool,
+    pub audio: Option<i64>,
     pub session: String,
     pub segments: Vec<Segment>,
     pub next: Option<Item>,
@@ -348,10 +411,19 @@ impl Api {
         );
         Ok(rows)
     }
-    pub fn library(&self, kind: &str, sort: &str, start: usize) -> Result<Page> {
+    pub fn library(&self, kind: &str, sort: &str, show: &str, genre: &str, start: usize) -> Result<Page> {
+        let genre = if genre.is_empty() { String::new() } else { format!("&genres={}", enc(genre)) };
         self.get(&format!(
-            "/Items?recursive=true&includeItemTypes={kind}&sortBy={sort}&startIndex={start}&limit=100&fields={FIELDS}"
+            "/Items?recursive=true&includeItemTypes={kind}&sortBy={sort}{show}{genre}&startIndex={start}&limit=100&fields={FIELDS}"
         ))
+    }
+    pub fn genres(&self, kind: &str) -> Result<Vec<String>> {
+        let p: Page = self.get(&format!("/Genres?includeItemTypes={kind}&sortBy=SortName"))?;
+        Ok(p.items.into_iter().map(|i| i.name).collect())
+    }
+    /// What a collection holds, in its own order.
+    pub fn children(&self, id: &str) -> Result<Vec<Item>> {
+        Ok(self.get::<Page>(&format!("/Items?parentId={id}&limit=200&fields={FIELDS}"))?.items)
     }
     pub fn search(&self, q: &str) -> Result<Vec<Item>> {
         let p: Page = self.get(&format!(
@@ -400,17 +472,49 @@ impl Api {
     }
 
     // ---- playing ----
-    pub fn plan(&self, id: &str) -> Result<PlayPlan> {
+    pub fn plan(&self, id: &str, o: &PlayOpts) -> Result<PlayPlan> {
         let item = self.item(id)?;
-        let info: PlaybackInfo = self.post(&format!("/Items/{id}/PlaybackInfo?userId={}", self.user.id), json!({}))?;
-        let Some(source) = info.media_sources.into_iter().next() else {
+        let path = format!("/Items/{id}/PlaybackInfo?userId={}", self.user.id);
+        let mut info: PlaybackInfo = self.post(&path, json!({}))?;
+        let versions: Vec<_> = info
+            .media_sources
+            .iter()
+            .map(|s| (s.id.clone(), s.label(&item.name)))
+            .collect();
+        let at = info.media_sources.iter().position(|s| Some(&s.id) == o.source.as_ref()).unwrap_or(0);
+        if info.media_sources.is_empty() {
             bail!("The server has no playable file for this title");
-        };
+        }
+        let mut source = info.media_sources.swap_remove(at);
+        let mut session = info.play_session_id.unwrap_or_default();
+        let audio = o.audio.or_else(|| pick_audio(&source.media_streams, &o.audio_lang));
+        // A file already small enough is better left as it is.
+        let converted = o.max_bitrate > 0 && source.bitrate.is_none_or(|b| b > o.max_bitrate);
+        if converted {
+            let mut body = json!({
+                "MediaSourceId": source.id, "MaxStreamingBitrate": o.max_bitrate,
+                "EnableDirectPlay": false, "EnableDirectStream": false, "EnableTranscoding": true,
+                "DeviceProfile": profile(o.max_bitrate),
+            });
+            if let Some(a) = audio {
+                body["AudioStreamIndex"] = a.into();
+            }
+            let info: PlaybackInfo = self.post(&path, body)?;
+            session = info.play_session_id.unwrap_or_default();
+            source = info
+                .media_sources
+                .into_iter()
+                .find(|s| s.id == source.id && s.transcoding_url.is_some())
+                .ok_or_else(|| anyhow!("The server can't lower the quality of this title. Choose Original in Options."))?;
+        }
         let segments = self.get::<Segments>(&format!("/MediaSegments/{id}")).map(|s| s.items).unwrap_or_default();
         let next = if item.is_episode() { self.after(&item).unwrap_or(None) } else { None };
-        Ok(PlayPlan { item, source, session: info.play_session_id.unwrap_or_default(), segments, next })
+        Ok(PlayPlan { item, source, versions, converted, audio, session, segments, next })
     }
     pub fn stream_url(&self, p: &PlayPlan) -> String {
+        if let Some(u) = p.source.transcoding_url.as_ref().filter(|_| p.converted) {
+            return format!("{}{u}", self.base);
+        }
         format!(
             "{}/Videos/{}/stream?static=true&mediaSourceId={}&playSessionId={}",
             self.base,
@@ -420,11 +524,40 @@ impl Api {
         )
     }
     pub fn subtitle_url(&self, p: &PlayPlan, s: &Stream) -> String {
+        if let Some(u) = s.delivery_url.as_ref().filter(|u| u.starts_with('/')) {
+            return format!("{}{u}", self.base);
+        }
         let ext = match s.codec.as_deref() {
             Some("subrip") | None => "srt",
             Some(c) => c,
         };
         format!("{}/Videos/{}/{}/Subtitles/{}/0/Stream.{ext}", self.base, p.item.id, p.source.id, s.index)
+    }
+
+    // ---- subtitles from the internet, through the server's plugins ----
+    pub fn find_subs(&self, source: &str, lang: &str) -> Result<Vec<RemoteSub>> {
+        let mut v: Vec<RemoteSub> = self.get(&format!("/Items/{source}/RemoteSearch/Subtitles/{lang}"))?;
+        // Made for exactly this file first, then what most people chose.
+        v.sort_by_key(|s| (!s.is_hash_match.unwrap_or(false), -s.download_count.unwrap_or(0)));
+        Ok(v)
+    }
+    /// Has the server store a subtitle, then waits for it to show up.
+    /// Returns the file's streams and the index of the new one.
+    pub fn get_sub(&self, item: &str, source: &str, sub: &str, known: &[String]) -> Result<(Vec<Stream>, i64)> {
+        self.post::<Value>(&format!("/Items/{source}/RemoteSearch/Subtitles/{}", enc(sub)), json!({}))?;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_secs(1));
+            let info: PlaybackInfo = self.post(&format!("/Items/{item}/PlaybackInfo?userId={}", self.user.id), json!({}))?;
+            let Some(s) = info.media_sources.into_iter().find(|s| s.id == source) else { continue };
+            let new = s.media_streams.iter().find(|m| {
+                m.kind == "Subtitle" && m.is_external && m.path.as_ref().is_some_and(|p| !known.contains(p))
+            });
+            if let Some(i) = new.map(|n| n.index) {
+                return Ok((s.media_streams, i));
+            }
+        }
+        bail!("The server did not add the subtitle. It may already have the same one.")
     }
     pub fn report(&self, what: Report, p: &PlayPlan, pos: f64, paused: bool) -> Result<Value> {
         let path = match what {
@@ -437,7 +570,7 @@ impl Api {
             json!({
                 "ItemId": p.item.id, "MediaSourceId": p.source.id, "PlaySessionId": p.session,
                 "PositionTicks": (pos * TICKS) as i64, "IsPaused": paused, "CanSeek": true,
-                "PlayMethod": "DirectPlay",
+                "PlayMethod": if p.converted { "Transcode" } else { "DirectPlay" },
             }),
         )
     }
@@ -476,6 +609,32 @@ impl Api {
     pub fn trickplay_url(&self, p: &PlayPlan, width: &str, tile: u32) -> String {
         format!("{}/Videos/{}/Trickplay/{width}/{tile}.jpg?mediaSourceId={}", self.base, p.item.id, enc(&p.source.id))
     }
+}
+
+/// What the app can take when the server converts: H.264 and stereo AAC in HLS.
+fn profile(bitrate: u64) -> Value {
+    let subs: Vec<Value> =
+        ["srt", "subrip", "ass", "ssa", "vtt", "pgssub"].iter().map(|f| json!({ "Format": f, "Method": "External" })).collect();
+    json!({
+        "MaxStreamingBitrate": bitrate,
+        "DirectPlayProfiles": [],
+        "TranscodingProfiles": [{
+            "Type": "Video", "Context": "Streaming", "Protocol": "hls", "Container": "ts",
+            "VideoCodec": "h264", "AudioCodec": "aac", "MaxAudioChannels": "2",
+            "MinSegments": 1, "BreakOnNonKeyFrames": true,
+        }],
+        "CodecProfiles": [{
+            "Type": "Video", "Codec": "h264",
+            "Conditions": [{ "Condition": "LessThanEqual", "Property": "VideoBitDepth", "Value": "8", "IsRequired": false }],
+        }],
+        "SubtitleProfiles": subs,
+    })
+}
+/// The sound track in the remembered language, else the file's default.
+fn pick_audio(streams: &[Stream], lang: &str) -> Option<i64> {
+    let audio = || streams.iter().filter(|s| s.kind == "Audio");
+    let known = audio().find(|s| !lang.is_empty() && s.language.as_deref() == Some(lang));
+    known.or_else(|| audio().find(|s| s.is_default)).or_else(|| audio().next()).map(|s| s.index)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -517,6 +676,17 @@ pub fn enc(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn audio_follows_language_then_default() {
+        let a = |index, l: &str, is_default| Stream {
+            index, is_default, kind: "Audio".into(), language: Some(l.into()), ..Default::default()
+        };
+        let v = [a(1, "eng", false), a(2, "jpn", true), a(3, "ukr", false)];
+        assert_eq!(pick_audio(&v, "ukr"), Some(3));
+        assert_eq!(pick_audio(&v, "deu"), Some(2));
+        assert_eq!(pick_audio(&v, ""), Some(2));
+        assert_eq!(pick_audio(&[], "ukr"), None);
+    }
     #[test]
     fn encodes_cyrillic_and_reserved() {
         assert_eq!(enc("Вій & a/b"), "%D0%92%D1%96%D0%B9%20%26%20a%2Fb");
