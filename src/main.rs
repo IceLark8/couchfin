@@ -12,6 +12,7 @@ mod sheet;
 #[cfg(feature = "testpad")]
 mod testpad;
 mod ui;
+mod update;
 
 use anyhow::{Result, anyhow};
 use egui_glow::glow::{self, HasContext};
@@ -20,7 +21,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 fn main() {
-    if let Err(e) = run() {
+    mpv::safe_dll_search();
+    update::remember_place();
+    // The window and everything else is closed again before a restart.
+    if let Err(e) = run().and_then(|again| if again { update::restart() } else { Ok(()) }) {
         eprintln!("{e:#}");
         let _ = sdl2::messagebox::show_simple_message_box(
             sdl2::messagebox::MessageBoxFlag::ERROR,
@@ -32,11 +36,12 @@ fn main() {
     }
 }
 
-fn run() -> Result<()> {
+/// True when the app should start again, after an update.
+fn run() -> Result<bool> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help") {
-        println!("couchfin [--windowed] [--server ADDRESS]");
-        return Ok(());
+        println!("couchfin [--windowed] [--server ADDRESS] [--log]");
+        return Ok(false);
     }
     let windowed = args.iter().any(|a| a == "--windowed");
     let server = args.iter().position(|a| a == "--server").and_then(|i| args.get(i + 1)).cloned();
@@ -69,6 +74,8 @@ fn run() -> Result<()> {
     sdl.mouse().show_cursor(false);
     let gl = Arc::new(unsafe { glow::Context::from_loader_function(|s| video.gl_get_proc_address(s) as *const _) });
     let mut painter = egui_glow::Painter::new(gl.clone(), "", None, true).map_err(|e| anyhow!("{e}"))?;
+
+    ui::set_max_side(unsafe { gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE) } as u32);
 
     // SDL has set itself up by now, and no other thread is running yet.
     mpv::plain_numbers();
@@ -159,5 +166,5 @@ fn run() -> Result<()> {
     }
     app.shutdown();
     painter.destroy();
-    Ok(())
+    Ok(app.restart)
 }

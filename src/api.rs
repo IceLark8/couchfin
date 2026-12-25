@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::net::UdpSocket;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use ureq::Agent;
 
@@ -186,6 +187,9 @@ pub struct ServerInfo {
 pub struct Found {
     pub address: String,
     pub name: String,
+    /// Who actually answered, when the address points elsewhere.
+    #[serde(skip)]
+    pub from: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -256,6 +260,7 @@ impl Api {
         let agent = Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(20)))
             .timeout_connect(Some(Duration::from_secs(5)))
+            .max_redirects(4)
             .http_status_as_error(false)
             .proxy(None)
             .build()
@@ -285,7 +290,7 @@ impl Api {
     fn read<T: DeserializeOwned>(r: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<T> {
         let mut r = r.map_err(|e| match e {
             ureq::Error::Timeout(_) => anyhow!("The server did not answer in time"),
-            e => anyhow!("Can't reach the server ({e})"),
+            e => anyhow!("Can't reach the server ({})", crate::mpv::redact(&e.to_string())),
         })?;
         match r.status().as_u16() {
             200..=299 => {}
@@ -330,10 +335,18 @@ impl Api {
         if s.is_empty() {
             bail!("Enter a server address");
         }
+        // "http://known-server@evil" would go to evil.
+        if s.contains(['@', '\\', '?', '#']) || s.contains(char::is_whitespace) {
+            bail!("That is not a server address");
+        }
         let tries = if s.contains("://") {
             vec![s.to_string()]
         } else if s.rsplit(':').next().is_some_and(|p| p.parse::<u16>().is_ok()) {
-            vec![format!("http://{s}"), format!("https://{s}")]
+            let (plain, safe) = (format!("http://{s}"), format!("https://{s}"));
+            if at_home(host(s)) { vec![plain, safe] } else { vec![safe, plain] }
+        } else if !at_home(host(s)) {
+            // Out on the internet, encryption first.
+            vec![format!("https://{s}"), format!("https://{s}:8920"), format!("http://{s}:8096"), format!("http://{s}")]
         } else {
             vec![format!("http://{s}:8096"), format!("https://{s}"), format!("http://{s}")]
         };
@@ -352,10 +365,10 @@ impl Api {
         }
         self.post("/QuickConnect/Initiate", json!({}))
     }
-    pub fn quick_wait(&self, secret: &str) -> Result<Login> {
+    pub fn quick_wait(&self, secret: &str, gone: &AtomicBool) -> Result<Login> {
         // Codes expire on the server; stop polling well after that.
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(600) {
+        while start.elapsed() < Duration::from_secs(600) && !gone.load(Ordering::Relaxed) {
             let q: QuickConnect = self.get(&format!("/QuickConnect/Connect?secret={}", enc(secret)))?;
             if q.authenticated {
                 return self.post("/Users/AuthenticateWithQuickConnect", json!({ "Secret": secret }));
@@ -512,7 +525,7 @@ impl Api {
         Ok(PlayPlan { item, source, versions, converted, audio, session, segments, next })
     }
     pub fn stream_url(&self, p: &PlayPlan) -> String {
-        if let Some(u) = p.source.transcoding_url.as_ref().filter(|_| p.converted) {
+        if let Some(u) = p.source.transcoding_url.as_ref().filter(|u| p.converted && u.starts_with('/')) {
             return format!("{}{u}", self.base);
         }
         format!(
@@ -531,7 +544,9 @@ impl Api {
             Some("subrip") | None => "srt",
             Some(c) => c,
         };
-        format!("{}/Videos/{}/{}/Subtitles/{}/0/Stream.{ext}", self.base, p.item.id, p.source.id, s.index)
+        let u = format!("{}/Videos/{}/{}/Subtitles/{}/0/Stream.{ext}", self.base, p.item.id, p.source.id, s.index);
+        // Converted films play without the sign-in header, see the player.
+        if p.converted { format!("{u}?ApiKey={}", enc(&self.token)) } else { u }
     }
 
     // ---- subtitles from the internet, through the server's plugins ----
@@ -577,7 +592,7 @@ impl Api {
 
     // ---- images ----
     fn img(&self, id: &str, kind: &str, tag: &str, w: u32) -> String {
-        format!("{}/Items/{id}/Images/{kind}?maxWidth={w}&quality=88&tag={tag}", self.base)
+        format!("{}/Items/{id}/Images/{kind}?maxWidth={w}&maxHeight={}&quality=88&tag={tag}", self.base, w * 2)
     }
     pub fn poster(&self, i: &Item, w: u32) -> Option<String> {
         i.image_tags.get("Primary").map(|t| self.img(&i.id, "Primary", t, w))
@@ -654,14 +669,48 @@ pub fn discover() -> Result<Vec<Found>> {
     }
     let (mut out, mut buf, t) = (Vec::<Found>::new(), [0u8; 2048], Instant::now());
     while t.elapsed() < Duration::from_millis(1800) {
-        if let Ok((n, _)) = s.recv_from(&mut buf)
-            && let Ok(f) = serde_json::from_slice::<Found>(&buf[..n])
+        if let Ok((n, who)) = s.recv_from(&mut buf)
+            && let Ok(mut f) = serde_json::from_slice::<Found>(&buf[..n])
+                && (f.address.starts_with("http://") || f.address.starts_with("https://"))
+                && !f.address.contains(['@', '\\', '?', '#'])
+                && out.len() < 12
                 && !out.iter().any(|o| o.address == f.address) {
+                    // Anyone on the network can answer, so show who did.
+                    let ip = who.ip().to_string();
+                    let own = matches!(host(&f.address), "127.0.0.1" | "localhost");
+                    f.from = (host(&f.address) != ip && !own).then_some(ip);
                     out.push(f);
                 }
     }
     mark_dirty();
     Ok(out)
+}
+
+/// The host in an address, without scheme, port or path.
+pub fn host(s: &str) -> &str {
+    let s = s.split_once("://").map_or(s, |p| p.1);
+    let s = s.split('/').next().unwrap_or("");
+    if let Some(v6) = s.strip_prefix('[') {
+        return v6.split(']').next().unwrap_or("");
+    }
+    s.split(':').next().unwrap_or("")
+}
+/// Addresses inside a home network, where Jellyfin rarely uses encryption.
+/// Tailscale's range is included: it encrypts everything itself.
+pub fn at_home(host: &str) -> bool {
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        let o = ip.octets();
+        return ip.is_private() || ip.is_loopback() || ip.is_link_local() || (o[0] == 100 && (64..128).contains(&o[1]));
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+        return ip.is_loopback() || matches!(ip.segments()[0] & 0xfe00, 0xfc00) || ip.segments()[0] & 0xffc0 == 0xfe80;
+    }
+    let h = host.to_lowercase();
+    !h.contains('.') || [".local", ".lan", ".home", ".internal", ".home.arpa", ".ts.net"].iter().any(|e| h.ends_with(e))
+}
+/// Whether passwords would cross the internet unprotected.
+pub fn exposed(base: &str) -> bool {
+    base.starts_with("http://") && !at_home(host(base))
 }
 
 pub fn enc(s: &str) -> String {
@@ -676,6 +725,25 @@ pub fn enc(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tells_home_from_internet() {
+        for h in ["192.168.1.5", "127.0.0.1", "100.100.1.2", "mediabox", "nas.local", "fe80::1", "box.tail1.ts.net"] {
+            assert!(at_home(h), "{h}");
+        }
+        for h in ["jellyfin.example.com", "8.8.8.8", "100.128.0.1", "2001:db8::1"] {
+            assert!(!at_home(h), "{h}");
+        }
+        assert!(exposed("http://jellyfin.example.com:8096"));
+        assert!(!exposed("https://jellyfin.example.com"));
+        assert_eq!(host("http://[fe80::1]:8096/x"), "fe80::1");
+        assert_eq!(host("https://a.example:8096/jf"), "a.example");
+    }
+    #[test]
+    fn refuses_misleading_addresses() {
+        for a in ["http://192.168.1.5:8096@evil", "a b", "http://x?y", "http:\\\\evil"] {
+            assert!(Api::resolve(a, "id").is_err_and(|e| e.to_string().contains("not a server address")), "{a}");
+        }
+    }
     #[test]
     fn audio_follows_language_then_default() {
         let a = |index, l: &str, is_default| Stream {

@@ -1,2 +1,19 @@
 /target
 /dist
+/couchfin/
+# Settings, logs and secrets of whoever runs a copy from here
+config.json
+config.tmp
+sound.txt
+player.log
+*.log
+.env*
+*.pem
+*.key
+# Built things
+*.exe
+*.dll
+*.so
+*.so.*
+*.tar.gz
+*.zip

@@ -3,6 +3,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use libloading::Library;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::io::Write;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,6 +11,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 type Handle = *mut c_void;
 type RenderCtx = *mut c_void;
 const AO_INIT_FAILED: c_int = -14;
+const LOG_ERROR: c_int = 20;
+/// Where Linux systems keep the certificates they trust. The bundled player
+/// cannot know which system it runs on.
+#[cfg(unix)]
+const CA_FILES: [&str; 4] = [
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+];
 
 #[repr(C)]
 struct Event {
@@ -28,6 +39,7 @@ struct LogMessage {
     prefix: *const c_char,
     level: *const c_char,
     text: *const c_char,
+    log_level: c_int,
 }
 #[repr(C)]
 struct RenderParam {
@@ -93,6 +105,8 @@ pub struct Mpv {
     rc: RenderCtx,
     wake: Box<AtomicBool>,
     last_log: String,
+    /// Opened with --log.
+    log: Option<std::fs::File>,
 }
 
 extern "C" fn on_update(p: *mut c_void) {
@@ -113,6 +127,19 @@ fn lib() -> Result<&'static Library> {
     let l = open_lib()?;
     Ok(LIB.get_or_init(|| l))
 }
+/// Windows would otherwise also look for libraries in the folder the app was
+/// started from. Called before anything else is loaded.
+pub fn safe_dll_search() {
+    #[cfg(windows)]
+    unsafe {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetDefaultDllDirectories(flags: u32) -> c_int;
+        }
+        const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x1000;
+        SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    }
+}
 fn open_lib() -> Result<Library> {
     let names: &[&str] = if cfg!(windows) {
         &["libmpv-2.dll", "mpv-2.dll"]
@@ -122,7 +149,10 @@ fn open_lib() -> Result<Library> {
     let dir = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.to_path_buf()));
     let mut last = None;
     for n in names {
-        for cand in [dir.as_ref().map(|d| d.join(n)), dir.as_ref().map(|d| d.join("lib").join(n)), Some(n.into())]
+        for cand in [dir.as_ref().map(|d| d.join(n)), dir.as_ref().map(|d| d.join("lib").join(n)), 
+            // The system's own copy, for builds from source. Never by bare name on
+            // Windows, where that could pick up a planted file.
+            cfg!(unix).then(|| n.into())]
             .into_iter()
             .flatten()
         {
@@ -181,7 +211,7 @@ impl Mpv {
                 bail!("mpv could not start");
             }
             let mut m =
-                Self { api, h, rc: null_mut(), wake: Box::new(AtomicBool::new(true)), last_log: String::new() };
+                Self { api, h, rc: null_mut(), wake: Box::new(AtomicBool::new(true)), last_log: String::new(), log: None };
             for (k, v) in [
                 ("config", "no"),
                 ("osc", "no"),
@@ -190,6 +220,11 @@ impl Mpv {
                 ("input-vo-keyboard", "no"),
                 ("terminal", "no"),
                 ("ytdl", "no"),
+                // Without these, a file that is really a playlist could send the
+                // player, sign-in and all, to someone else's server.
+                ("access-references", "no"),
+                ("autoload-files", "no"),
+                ("tls-verify", "yes"),
                 // The built-in scripts are for mpv's own window.
                 ("load-scripts", "no"),
                 ("load-stats-overlay", "no"),
@@ -215,10 +250,13 @@ impl Mpv {
             for (k, v) in extra {
                 m.option(k, v);
             }
-            // Opt-in, because mpv's log includes the sign-in token.
+            #[cfg(unix)]
+            if let Some(ca) = CA_FILES.iter().find(|p| std::path::Path::new(p).exists()) {
+                m.option("tls-ca-file", ca);
+            }
+            // Written here and not by mpv, whose own log would hold the sign-in.
             if std::env::args().any(|a| a == "--log") {
-                let p = crate::config::dir().join("player.log");
-                m.option("log-file", &p.to_string_lossy());
+                m.log = crate::config::private_file("player.log").ok();
             }
             #[cfg(feature = "testpad")]
             if let Ok(ao) = std::env::var("COUCHFIN_AO") {
@@ -231,7 +269,8 @@ impl Mpv {
                 }
             }
             m.check((m.api.initialize)(m.h))?;
-            (m.api.request_log_messages)(m.h, c"error".as_ptr());
+            let level = if m.log.is_some() { c"v" } else { c"error" };
+            (m.api.request_log_messages)(m.h, level.as_ptr());
 
             Ok(m)
         }
@@ -304,9 +343,14 @@ impl Mpv {
                     0 => return out,
                     2 => {
                         let l = &*(e.data as *const LogMessage);
-                        let s = CStr::from_ptr(l.text).to_string_lossy().trim().to_string();
-                        eprintln!("mpv: {s}");
-                        self.last_log = s;
+                        let s = redact(CStr::from_ptr(l.text).to_string_lossy().trim());
+                        if let Some(f) = &mut self.log {
+                            let _ = writeln!(f, "[{}] {s}", CStr::from_ptr(l.prefix).to_string_lossy());
+                        }
+                        if l.log_level <= LOG_ERROR {
+                            eprintln!("mpv: {s}");
+                            self.last_log = s;
+                        }
                     }
                     7 => {
                         let f = &*(e.data as *const EndFile);
@@ -369,8 +413,9 @@ pub fn list_audio_devices() -> Result<Vec<(String, String)>> {
 
 /// Two rising tones on the chosen output. The answer is a sentence for the user.
 pub fn test_sound(device: &str, stereo: bool) -> Result<String> {
-    let file = std::env::temp_dir().join(format!("couchfin-test-{}.wav", std::process::id()));
-    std::fs::write(&file, chime())?;
+    let name = "test-sound.wav";
+    crate::config::private_file(name)?.write_all(&chime())?;
+    let file = crate::config::dir().join(name);
     let r = (|| {
         let mut m = Mpv::bare(&[
             ("vo", "null"),
@@ -437,6 +482,13 @@ fn chime() -> Vec<u8> {
 mod tests {
     use super::*;
     #[test]
+    fn logs_hide_the_sign_in() {
+        let s = redact("Failed to open http://h:8096/videos/1/master.m3u8?DeviceId=a&ApiKey=SECRET.\nnext line");
+        assert_eq!(s, "Failed to open http://h:8096/videos/1/master.m3u8?\nnext line");
+        assert!(!redact("header: Authorization: MediaBrowser Token=\"SECRET\"").contains("SECRET"));
+        assert!(!redact("url='http://h/a?api_key=SECRET' x").contains("SECRET"));
+    }
+    #[test]
     fn keeps_one_sound_system() {
         let v = [("auto", "Autoselect"), ("pulse/a", "TV"), ("alsa/a", "TV raw"), ("sdl", "SDL")];
         let t = tidy_devices(v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect());
@@ -453,6 +505,33 @@ impl Drop for Mpv {
             (self.api.terminate_destroy)(self.h);
         }
     }
+}
+
+/// Removes what could sign someone in: the query part of addresses, and
+/// authorization headers.
+pub fn redact(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for (n, line) in s.split('\n').enumerate() {
+        if n > 0 {
+            out.push('\n');
+        }
+        let low = line.to_ascii_lowercase();
+        if ["authorization", "token=", "token:", "mediabrowser"].iter().any(|w| low.contains(w)) {
+            out += "(hidden: sign-in details)";
+            continue;
+        }
+        let mut inside = false;
+        for c in line.chars() {
+            if c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')') {
+                inside = false;
+            }
+            if !inside {
+                out.push(c);
+            }
+            inside |= c == '?';
+        }
+    }
+    out
 }
 
 fn cs(s: &str) -> CString {

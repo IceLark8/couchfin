@@ -7,9 +7,12 @@ use crate::osk::{Osk, OskEvent};
 use crate::player::{Out, Player, QUALITIES, episode_row, minutes};
 use crate::sheet::{Col, Kind, Row, Sheet};
 use crate::ui::*;
-use anyhow::Result;
+use crate::update::{self, Offer, Progress};
+use anyhow::{Result, anyhow};
 use egui::{Color32, pos2, vec2};
 use serde_json::Value;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const CARD: (f32, f32) = (416.0, 234.0);
 const POSTER: (f32, f32) = (220.0, 330.0);
@@ -44,6 +47,13 @@ struct SignIn {
     name: String,
     login: Option<Load<Login>>,
     error: Option<String>,
+    /// Set when this screen closes, so that a code entered later signs no one in.
+    gone: Arc<AtomicBool>,
+}
+impl Drop for SignIn {
+    fn drop(&mut self) {
+        self.gone.store(true, Ordering::Relaxed);
+    }
 }
 impl SignIn {
     fn new(api: &Api) -> Self {
@@ -57,6 +67,7 @@ impl SignIn {
             name: String::new(),
             login: None,
             error: None,
+            gone: Default::default(),
         }
     }
 }
@@ -366,6 +377,22 @@ fn load<T: Send + 'static>(api: &Api, id: &str, f: impl FnOnce(&Api, &str) -> Re
     Load::start(move || f(&api, &id))
 }
 
+/// Like `load`, for changes that must reach the server in order.
+fn save(api: &Api, id: &str, f: impl FnOnce(&Api, &str) -> Result<Value> + Send + 'static) -> Load<Value> {
+    let (api, id) = (api.clone(), id.to_string());
+    Load::queued(move || f(&api, &id).map_err(|e| anyhow!("Not saved: {e}")))
+}
+
+/// Getting a newer version of the app.
+enum Upd {
+    Idle,
+    /// Whether someone asked and wants to hear that there is none.
+    Looking(Load<Option<Offer>>, bool),
+    /// On screen since when; `None` while waiting for a good moment.
+    Asking(Offer, Option<f64>),
+    Getting(Offer, Load<()>, Arc<Progress>),
+}
+
 enum Screen {
     Connect(Connect),
     SignIn(SignIn),
@@ -380,6 +407,7 @@ enum Go {
     Reload,
     SignOut,
     Server,
+    Update,
     Quit,
 }
 
@@ -397,7 +425,14 @@ pub struct App {
     clock: f64,
     asking_quit: bool,
     new_server: bool,
+    upd: Upd,
+    /// What the last look for updates found, for Settings.
+    upd_note: String,
+    next_look: f64,
+    last_input: f64,
     pub quit: bool,
+    /// Start again after quitting.
+    pub restart: bool,
 }
 
 impl App {
@@ -415,8 +450,18 @@ impl App {
             clock: 0.0,
             asking_quit: false,
             new_server: true,
+            upd: Upd::Idle,
+            upd_note: String::new(),
+            next_look: 3.0,
+            last_input: 0.0,
             quit: false,
+            restart: false,
         };
+        // Versions up to 0.3.0 left the sign-in in their log.
+        let log = crate::config::dir().join("player.log");
+        if !a.cfg.token.is_empty() && std::fs::read(&log).is_ok_and(|l| String::from_utf8_lossy(&l).contains(&a.cfg.token)) {
+            let _ = std::fs::remove_file(log);
+        }
         let asked = server.filter(|s| s.trim_end_matches('/') != a.cfg.server);
         if asked.is_none() && !a.cfg.server.is_empty() && !a.cfg.token.is_empty() {
             let mut api = Api::new(&a.cfg.server, &a.cfg.device_id);
@@ -478,10 +523,19 @@ impl App {
         let Some(mut api) = self.api.clone() else { return };
         api.token = l.access_token.clone();
         api.user = l.user.clone();
+        // The sign-in being replaced would otherwise stay valid for ever.
+        if !self.cfg.token.is_empty() && self.cfg.token != l.access_token {
+            let mut old = Api::new(&self.cfg.server, &self.cfg.device_id);
+            old.token = self.cfg.token.clone();
+            self.saving.push(Load::queued(move || Ok(old.logout().unwrap_or_default())));
+        }
+        self.check = None;
         self.cfg.server = api.base.clone();
         self.cfg.token = l.access_token;
         self.cfg.user = l.user;
-        self.cfg.save();
+        if !self.cfg.save() {
+            self.say("Your settings could not be saved, so you will have to sign in again next time");
+        }
         self.enter(api);
     }
     fn say(&mut self, s: impl Into<String>) {
@@ -494,7 +548,8 @@ impl App {
             self.finish(p);
         }
         for _ in 0..40 {
-            if self.after_stop.as_mut().is_none_or(|l| l.poll()) {
+            self.saving.retain_mut(|l| !l.poll());
+            if self.after_stop.as_mut().is_none_or(|l| l.poll() || !l.pending()) && self.saving.is_empty() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -514,6 +569,7 @@ impl App {
             mark_dirty();
         }
         self.background();
+        self.look_for_updates(!inputs.is_empty());
 
         if let Some(p) = &mut self.player {
             if let Out::Exit(l) = p.update(inputs, dt, &mut self.cfg) {
@@ -527,6 +583,9 @@ impl App {
             return;
         }
         for i in inputs {
+            if self.update_key(i) {
+                continue;
+            }
             if self.asking_quit {
                 match i {
                     In::Key(Key::A, _) => self.quit = true,
@@ -573,13 +632,27 @@ impl App {
             Go::SignOut => {
                 if let Some(api) = self.api.clone() {
                     let base = api.base.clone();
-                    self.saving.push(Load::start(move || api.logout()));
+                    self.saving.push(Load::queued(move || {
+                        api.logout().map_err(|e| {
+                            anyhow!("Signed out here, but the server still lists this device: {e}")
+                        })
+                    }));
+                    self.check = None;
                     self.cfg.token.clear();
+                    self.cfg.user = User::default();
                     self.cfg.save();
+                    let _ = std::fs::remove_file(crate::config::dir().join("player.log"));
                     self.to_sign_in(&base);
                 }
             }
-            Go::Server => self.screen = Screen::Connect(Connect::new()),
+            Go::Server => {
+                self.check = None;
+                self.screen = Screen::Connect(Connect::new());
+            }
+            Go::Update if matches!(self.upd, Upd::Idle) => {
+                self.upd = Upd::Looking(Load::start(update::check), true);
+            }
+            Go::Update => {}
             Go::Quit => self.asking_quit = true,
         }
     }
@@ -604,7 +677,7 @@ impl App {
         self.saving.retain_mut(|l| {
             let done = l.poll();
             if let Some(e) = l.err() {
-                failed = Some(format!("Not saved: {e}"));
+                failed = Some(e.to_string());
             }
             !done
         });
@@ -647,8 +720,8 @@ impl App {
                     && let Some(q) = s.quick.ok() {
                         #[cfg(feature = "testpad")]
                         eprintln!("quick connect code {}", q.code);
-                        let (a, secret) = (api.clone(), q.secret.clone());
-                        s.wait = Some(Load::start(move || a.quick_wait(&secret)));
+                        let (a, secret, gone) = (api.clone(), q.secret.clone(), s.gone.clone());
+                        s.wait = Some(Load::start(move || a.quick_wait(&secret, &gone)));
                     }
                 let mut done = None;
                 if s.wait.as_mut().is_some_and(|w| w.poll()) {
@@ -771,6 +844,130 @@ impl App {
                 }
             }
         }
+    }
+
+    // ---- new versions ----
+    fn look_for_updates(&mut self, busy: bool) {
+        if busy {
+            self.last_input = self.clock;
+        }
+        if self.cfg.auto_update && self.clock > self.next_look && matches!(self.upd, Upd::Idle) {
+            self.next_look = self.clock + 24.0 * 3600.0;
+            self.upd = Upd::Looking(Load::start(update::check), false);
+        }
+        match &mut self.upd {
+            Upd::Looking(l, asked) => {
+                if !l.poll() {
+                    return;
+                }
+                let (asked, found) = (*asked, l.ok().cloned());
+                let failed = l.err().map(String::from);
+                self.upd = Upd::Idle;
+                match found.flatten() {
+                    Some(o) => {
+                        self.upd_note = format!("{} is available", o.version);
+                        if !update::can_install() {
+                            if asked {
+                                self.say("This copy can't update itself. Get the new version from github.com/IceLark8/couchfin");
+                            }
+                        } else if asked {
+                            self.upd = Upd::Asking(o, Some(self.clock));
+                        } else if o.version != self.cfg.declined {
+                            self.upd = Upd::Asking(o, None);
+                        }
+                    }
+                    None if asked => {
+                        self.upd_note = failed.unwrap_or_else(|| "This is the latest version".into());
+                    }
+                    None => {}
+                }
+                mark_dirty();
+            }
+            // Never over a film, and not in the middle of pressing buttons.
+            Upd::Asking(_, since @ None) => {
+                let quiet = self.clock - self.last_input > 1.5;
+                if quiet && self.player.is_none() && !self.asking_quit && matches!(self.screen, Screen::Main { .. }) {
+                    *since = Some(self.clock);
+                    mark_dirty();
+                }
+            }
+            Upd::Getting(_, l, _) => {
+                if !l.poll() {
+                    return;
+                }
+                let failed = l.err().map(String::from);
+                self.upd = Upd::Idle;
+                match failed {
+                    None => (self.restart, self.quit) = (true, true),
+                    Some(e) if e == "Cancelled" => {}
+                    Some(e) => self.say(format!("Not updated. {e}.")),
+                }
+            }
+            _ => {}
+        }
+    }
+    /// True when the key was for the update window.
+    fn update_key(&mut self, i: &In) -> bool {
+        let In::Key(k, held) = i else { return !matches!(self.upd, Upd::Idle | Upd::Looking(..) | Upd::Asking(_, None)) };
+        match &self.upd {
+            Upd::Asking(o, Some(since)) => {
+                match k {
+                    // The window may have appeared just before the press.
+                    Key::A if *held == 0 && self.clock - since > 0.7 => {
+                        let (o, p) = (o.clone(), Arc::new(Progress::default()));
+                        let (o2, p2) = (o.clone(), p.clone());
+                        self.upd = Upd::Getting(o, Load::start(move || o2.install(&p2)), p);
+                    }
+                    Key::B => {
+                        self.cfg.declined = o.version.clone();
+                        self.cfg.save();
+                        self.upd = Upd::Idle;
+                    }
+                    _ => {}
+                }
+                true
+            }
+            Upd::Getting(_, _, p) => {
+                if *k == Key::B {
+                    p.cancel.store(true, Ordering::Relaxed);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+    fn draw_update(&self, ui: &mut Ui) {
+        let (o, progress) = match &self.upd {
+            Upd::Asking(o, Some(_)) => (o, None),
+            Upd::Getting(o, _, p) => (o, Some(p)),
+            _ => return,
+        };
+        ui.fill(rect(0.0, 0.0, ui.w, ui.h), 0.0, Color32::from_black_alpha(190));
+        let notes = ui.layout(&o.notes, 26.0, Regular, dim(), 780.0, 7);
+        let h = 330.0 + notes.size().y;
+        let r = egui::Rect::from_center_size(pos2(ui.w / 2.0, ui.h / 2.0), vec2(900.0, h));
+        let x = r.left() + 60.0;
+        ui.fill(r, 18.0, panel());
+        ui.text(pos2(x, r.top() + 50.0), 0.0, &format!("Couchfin {} is available", o.version), 44.0, Heavy, ink());
+        let have = format!("You have {}. The download is {} MB.", env!("CARGO_PKG_VERSION"), (o.size() >> 20).max(1));
+        ui.text(pos2(x, r.top() + 114.0), 0.0, &have, 24.0, Regular, faint());
+        ui.p.galley(pos2(x, r.top() + 166.0), notes, dim());
+        let y = r.bottom() - 118.0;
+        let Some(p) = progress else {
+            let w = ui.button(pos2(x, y), None, "Update now", 1.0);
+            ui.text(pos2(x + w + 40.0, y + 18.0), 0.0, "Press B for not now", 26.0, Regular, dim());
+            return;
+        };
+        let t = p.got.load(Ordering::Relaxed) as f32 / o.size().max(1) as f32;
+        let say = if p.cancel.load(Ordering::Relaxed) {
+            "Stopping…"
+        } else if t < 1.0 {
+            "Downloading. Press B to cancel."
+        } else {
+            "Installing. Couchfin will restart by itself."
+        };
+        ui.text(pos2(x, y), 0.0, say, 26.0, Regular, dim());
+        ui.bar(rect(x, y + 50.0, 780.0, 8.0), t.min(1.0));
     }
 
     // ---- input per screen ----
@@ -899,7 +1096,13 @@ impl App {
                     let Some(api) = api else { return };
                     match details.last_mut() {
                         Some(d) => draw_details(ui, d, &api),
-                        None => draw_browse(ui, browse, &api, &self.cfg),
+                        None => {
+                            let upd = match &self.upd {
+                                Upd::Looking(..) => "Looking…",
+                                _ => &self.upd_note,
+                            };
+                            draw_browse(ui, browse, &api, &self.cfg, upd)
+                        }
                     }
                 }
             }
@@ -911,6 +1114,9 @@ impl App {
             ui.text(c - vec2(0.0, 75.0), 0.5, "Exit Couchfin?", 44.0, Heavy, ink());
             ui.button(c + vec2(-176.0, 20.0), None, "Exit", 1.0);
             ui.text(c + vec2(110.0, 37.0), 0.5, "Press B to stay", 26.0, Regular, dim());
+        }
+        if self.player.is_none() {
+            self.draw_update(ui);
         }
         if let Some((t, _)) = &self.toast {
             let g = ui.layout(t, 26.0, Semi, WHITE, 1200.0, 2);
@@ -1036,7 +1242,7 @@ fn browse_key(b: &mut Browse, i: &In, clock: f64, cfg: &mut Config) -> Option<Go
     None
 }
 
-const SETTINGS: usize = 10;
+const SETTINGS: usize = 12;
 const ASK_AFTER: [u32; 4] = [3, 5, 1, 0];
 fn settings_key(b: &mut Browse, i: &In, cfg: &mut Config) -> Option<Go> {
     let In::Key(k, _) = i else { return None };
@@ -1063,7 +1269,7 @@ fn settings_key(b: &mut Browse, i: &In, cfg: &mut Config) -> Option<Go> {
         Key::Up => b.set_at -= 1,
         Key::Down => b.set_at = (b.set_at + 1).min(SETTINGS - 1),
         Key::B => b.in_nav = true,
-        Key::A | Key::Left | Key::Right if matches!(b.set_at, 1 | 3..=6) => {
+        Key::A | Key::Left | Key::Right if matches!(b.set_at, 1 | 3..=7) => {
             // Left goes back through the choices; the others go forward.
             let turn = |at: usize, n: usize| if *k == Key::Left { (at + n - 1) % n } else { (at + 1) % n };
             match b.set_at {
@@ -1077,7 +1283,8 @@ fn settings_key(b: &mut Browse, i: &In, cfg: &mut Config) -> Option<Go> {
                     let at = ASK_AFTER.iter().position(|a| *a == cfg.ask_after).unwrap_or(0);
                     cfg.ask_after = ASK_AFTER[turn(at, ASK_AFTER.len())];
                 }
-                _ => cfg.light = !cfg.light,
+                6 => cfg.light = !cfg.light,
+                _ => cfg.auto_update = !cfg.auto_update,
             }
             cfg.save();
         }
@@ -1088,8 +1295,9 @@ fn settings_key(b: &mut Browse, i: &In, cfg: &mut Config) -> Option<Go> {
                 b.picking = Some(usize::MAX);
             }
             2 => test_sound(b, cfg),
-            7 => return Some(Go::SignOut),
-            8 => return Some(Go::Server),
+            8 => return Some(Go::Update),
+            9 => return Some(Go::SignOut),
+            10 => return Some(Go::Server),
             _ => return Some(Go::Quit),
         },
         _ => {}
@@ -1139,7 +1347,7 @@ fn details_key(d: &mut Details, i: &In, api: &Api, saving: &mut Vec<Load<Value>>
             let e = d.episodes.as_mut()?.ok_mut()?.get_mut(ep)?;
             let on = !e.user_data.played;
             e.user_data.played = on;
-            saving.push(load(api, &e.id, move |a, id| a.set_played(id, on)));
+            saving.push(save(api, &e.id, move |a, id| a.set_played(id, on)));
         }
         Key::Left | Key::Right => {
             let step = |at: usize, n: usize| {
@@ -1166,13 +1374,13 @@ fn details_key(d: &mut Details, i: &In, api: &Api, saving: &mut Vec<Load<Value>>
                     Act::List => {
                         let on = !d.item.user_data.is_favorite;
                         d.item.user_data.is_favorite = on;
-                        saving.push(load(api, &d.item.id, move |a, id| a.set_favorite(id, on)));
+                        saving.push(save(api, &d.item.id, move |a, id| a.set_favorite(id, on)));
                     }
                     Act::Watched => {
                         let on = !d.item.user_data.played;
                         d.item.user_data.played = on;
                         d.item.user_data.playback_position_ticks = 0;
-                        saving.push(load(api, &d.item.id, move |a, id| a.set_played(id, on)));
+                        saving.push(save(api, &d.item.id, move |a, id| a.set_played(id, on)));
                     }
                 }
             }
@@ -1230,7 +1438,13 @@ fn draw_connect(ui: &mut Ui, c: &Connect, first: bool) {
             "Found on your network"
         };
         ui.text(pos2(x, 290.0), 0.0, sub, 26.0, Regular, dim());
-        let mut rows: Vec<(String, String)> = found.iter().map(|f| (f.name.clone(), f.address.clone())).collect();
+        let mut rows: Vec<(String, String)> = found
+            .iter()
+            .map(|f| {
+                let from = f.from.as_ref().map(|ip| format!("  (answer from {ip})")).unwrap_or_default();
+                (f.name.clone(), f.address.clone() + &from)
+            })
+            .collect();
         rows.push(("Enter an address".into(), String::new()));
         rows.push(("Search again".into(), String::new()));
         for (i, (a, b)) in rows.iter().enumerate() {
@@ -1274,6 +1488,10 @@ fn draw_sign_in(ui: &mut Ui, s: &SignIn, base: &str) {
     let mid = ui.w / 2.0;
     ui.text(pos2(MARGIN, 220.0), 0.0, "Sign in", 60.0, Heavy, ink());
     ui.text_max(pos2(MARGIN, 300.0), 0.0, base, 26.0, Regular, faint(), mid - 200.0);
+    if api::exposed(base) {
+        let s = "Not encrypted: others on the way could read your password";
+        ui.text_max(pos2(MARGIN, 336.0), 0.0, s, 24.0, Semi, ACCENT, mid - 200.0);
+    }
     let users = s.users.ok().cloned().unwrap_or_default();
     let mut rows: Vec<String> = users.iter().map(|u| u.name.clone()).collect();
     rows.push("Type user name and password".into());
@@ -1394,7 +1612,7 @@ fn message(ui: &mut Ui, head: &str, sub: &str) {
     ui.text(c + vec2(0.0, 66.0), 0.5, sub, 26.0, Regular, dim());
 }
 
-fn draw_browse(ui: &mut Ui, b: &mut Browse, api: &Api, cfg: &Config) {
+fn draw_browse(ui: &mut Ui, b: &mut Browse, api: &Api, cfg: &Config, upd: &str) {
     match b.tab {
         Tab::Home => draw_home(ui, b, api),
         Tab::Movies | Tab::Shows | Tab::Collections => {
@@ -1407,12 +1625,12 @@ fn draw_browse(ui: &mut Ui, b: &mut Browse, api: &Api, cfg: &Config) {
             draw_grid(ui, g, api, active);
         }
         Tab::Search => draw_search(ui, b, api),
-        Tab::Settings => draw_settings(ui, b, api, cfg),
+        Tab::Settings => draw_settings(ui, b, api, cfg, upd),
     }
     draw_nav(ui, b, cfg);
 }
 
-fn draw_settings(ui: &mut Ui, b: &mut Browse, api: &Api, cfg: &Config) {
+fn draw_settings(ui: &mut Ui, b: &mut Browse, api: &Api, cfg: &Config, upd: &str) {
     ui.backdrop(None, 0.0);
     let (w, x) = (1100.0, ui.w / 2.0 - 550.0);
     if let Some(at) = b.picking {
@@ -1457,6 +1675,8 @@ fn draw_settings(ui: &mut Ui, b: &mut Browse, api: &Api, cfg: &Config) {
         ("Intros and recaps", if cfg.auto_skip { "Skip automatically" } else { "Show a Skip button" }),
         ("Ask if still watching", ask.as_str()),
         ("Theme", if cfg.light { "Light" } else { "Dark" }),
+        ("Automatic updates", if cfg.auto_update { "On, asks first" } else { "Off" }),
+        ("Check for updates", upd),
         ("Sign out", cfg.user.name.as_str()),
         ("Use another server", api.base.as_str()),
         ("Exit Couchfin", ""),
@@ -1465,11 +1685,12 @@ fn draw_settings(ui: &mut Ui, b: &mut Browse, api: &Api, cfg: &Config) {
     let (top, pitch) = (212.0, 92.0);
     let view = egui::Rect::from_min_max(pos2(x - 14.0, top - 8.0), pos2(x + w + 14.0, ui.h - 96.0));
     let max = rows.len() as f32 * pitch + 26.0 - view.height();
+    let max = max.max(0.0);
     let scroll = ui.ease("set-scroll", ((b.set_at as f32 - 4.0) * pitch).clamp(0.0, max), 14.0);
     ui.clip(view, |ui| {
         for (i, (a, s)) in rows.into_iter().enumerate() {
             // A gap sets the account rows apart from the preferences.
-            let y = top + i as f32 * pitch + if i > 6 { 26.0 } else { 0.0 } - scroll;
+            let y = top + i as f32 * pitch + if i > 8 { 26.0 } else { 0.0 } - scroll;
             list_row(ui, "set", i, at, x, y, w, a, s);
         }
     });

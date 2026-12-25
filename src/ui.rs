@@ -7,7 +7,7 @@ use egui::text::{LayoutJob, TextFormat};
 use egui::*;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 
 pub const BG: Color32 = Color32::from_rgb(11, 11, 15);
@@ -25,6 +25,28 @@ pub fn set_light(on: bool) {
 }
 pub fn is_light() -> bool {
     LIGHT.load(Ordering::Relaxed)
+}
+static MAX_SIDE: AtomicU32 = AtomicU32::new(4096);
+/// What the graphics driver allows. Larger pictures would end the app.
+pub fn set_max_side(px: u32) {
+    MAX_SIDE.store(px.clamp(1024, 8192), Ordering::Relaxed);
+}
+pub fn max_side() -> u32 {
+    MAX_SIDE.load(Ordering::Relaxed)
+}
+/// Pictures come from outside, so their claimed size is checked before any
+/// memory is set aside for them.
+fn decode(b: &[u8]) -> Option<ColorImage> {
+    let mut r = image::ImageReader::new(std::io::Cursor::new(b)).with_guessed_format().ok()?;
+    let mut l = image::Limits::default();
+    (l.max_image_width, l.max_image_height) = (Some(max_side()), Some(max_side()));
+    l.max_alloc = Some(256 << 20);
+    r.limits(l);
+    // A decoder's bug must not take the worker thread with it.
+    let i = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.decode())).ok()?.ok()?;
+    let i = i.to_rgba8();
+    let fits = i.width() > 0 && i.height() > 0 && i.width().max(i.height()) <= max_side();
+    fits.then(|| ColorImage::from_rgba_unmultiplied([i.width() as usize, i.height() as usize], i.as_raw()))
 }
 fn pick(dark: Color32, light: Color32) -> Color32 {
     if is_light() { light } else { dark }
@@ -95,7 +117,7 @@ pub enum Icon {
 
 enum Slot {
     Loading,
-    Ready { tex: TextureHandle, born: f64, used: u64 },
+    Ready { tex: TextureHandle, bytes: usize, born: f64, used: u64 },
     Failed(f64),
 }
 type Queue = Arc<(Mutex<Vec<(String, Api)>>, Condvar)>;
@@ -123,11 +145,8 @@ impl Images {
                             }
                         }
                     };
-                    let img = api.bytes(&url).and_then(|b| Ok(image::load_from_memory(&b)?)).map(|i| {
-                        let i = i.to_rgba8();
-                        ColorImage::from_rgba_unmultiplied([i.width() as usize, i.height() as usize], i.as_raw())
-                    });
-                    if tx.send((url, img.ok())).is_err() {
+                    let img = api.bytes(&url).ok().and_then(|b| decode(&b));
+                    if tx.send((url, img)).is_err() {
                         return;
                     }
                     mark_dirty();
@@ -140,6 +159,8 @@ impl Images {
         while let Ok((url, img)) = self.rx.try_recv() {
             let slot = match img {
                 Some(i) => Slot::Ready {
+                    // Smaller copies for scaling add a third.
+                    bytes: i.pixels().len() * 4 * 4 / 3,
                     tex: ctx.load_texture("net", i, TextureOptions::LINEAR.with_mipmap_mode(Some(TextureFilter::Linear))),
                     born: now,
                     used: frame,
@@ -149,17 +170,28 @@ impl Images {
             self.slots.insert(url, slot);
         }
         const KEEP: usize = 260;
-        let mut ages: Vec<u64> =
-            self.slots.values().filter_map(|s| if let Slot::Ready { used, .. } = s { Some(*used) } else { None }).collect();
-        if ages.len() > KEEP {
-            ages.sort_unstable();
-            let cut = ages[ages.len() - KEEP * 3 / 4];
+        const KEEP_BYTES: usize = 600 << 20;
+        let mut ages: Vec<(u64, usize)> = self
+            .slots
+            .values()
+            .filter_map(|s| if let Slot::Ready { used, bytes, .. } = s { Some((*used, *bytes)) } else { None })
+            .collect();
+        if ages.len() > KEEP || ages.iter().map(|a| a.1).sum::<usize>() > KEEP_BYTES {
+            // Keep the latest three quarters of what is allowed.
+            ages.sort_unstable_by(|a, b| b.cmp(a));
+            let mut sum = 0;
+            let cut = ages.iter().take(KEEP * 3 / 4).take_while(|a| {
+                sum += a.1;
+                sum <= KEEP_BYTES * 3 / 4
+            });
+            // What was on screen a moment ago always stays.
+            let cut = cut.last().map_or(frame, |a| a.0).min(frame.saturating_sub(2));
             self.slots.retain(|_, s| !matches!(s, Slot::Ready { used, .. } if *used < cut));
         }
     }
     fn get(&mut self, api: &Api, url: &str, now: f64, frame: u64) -> Option<(TextureId, Vec2, f64)> {
         match self.slots.get_mut(url) {
-            Some(Slot::Ready { tex, born, used }) => {
+            Some(Slot::Ready { tex, born, used, .. }) => {
                 *used = frame;
                 return Some((tex.id(), tex.resolution_vec2(), *born));
             }
@@ -255,7 +287,7 @@ impl Ui {
         let mut input = RawInput {
             screen_rect: Some(rect(0.0, 0.0, self.w, self.h)),
             time: Some(now),
-            max_texture_side: Some(8192),
+            max_texture_side: Some(max_side() as usize),
             ..Default::default()
         };
         input.viewports.entry(ViewportId::ROOT).or_default().native_pixels_per_point = Some(self.ppp);
@@ -292,7 +324,8 @@ impl Ui {
             Heavy => "heavy",
         };
         let mut j = LayoutJob::single_section(
-            s.to_owned(),
+            // Nothing on screen needs more, and endless text would freeze it.
+            s.chars().take(4000).collect(),
             TextFormat {
                 font_id: FontId::new(size, FontFamily::Name(fam.into())),
                 color: c,

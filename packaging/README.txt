@@ -46,8 +46,21 @@ SUBTITLES
 
 OPTIONS
   couchfin --windowed --server http://192.168.1.20:8096
-  --log writes the video engine's full log to player.log in the settings folder.
-  It contains your sign-in token, so don't share it.
+  --log writes the video engine's log to player.log in the settings folder, with
+  sign-in details left out. It still names your server and what you played.
+
+UPDATES
+  Couchfin looks on GitHub for a new version at the start and once a day, and asks
+  before it installs anything. Settings > Automatic updates turns this off;
+  Check for updates looks right away. Only updates signed by the project are
+  accepted. The version before stays in the folder "previous" until the next one.
 
 Settings are in %APPDATA%\couchfin or ~/.config/couchfin.
-The video engine is mpv (https://mpv.io), GPL v2 or later. The font is Inter (OFL).
+
+LICENCE
+  Couchfin is free software under the GNU General Public License, version 3, and
+  comes without any warranty. See LICENSE.txt. Source code:
+  https://github.com/IceLark8/couchfin
+  The video engine is mpv (https://mpv.io) with FFmpeg, and the font is Inter.
+  Their licences and those of all other parts are in the folder "licenses", which
+  also says where the source code of each is.

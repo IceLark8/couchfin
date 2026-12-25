@@ -100,6 +100,8 @@ pub struct Player {
     asking: bool,
     episodes: Option<Episodes>,
     last_report: f64,
+    /// The latest regular report, so that a slow server is not sent more.
+    reporting: Option<Load<Value>>,
     last_poll: f64,
     settled: f64,
     sub_pref_until: f64,
@@ -128,8 +130,6 @@ impl Player {
         mpv.set("audio-device", &cfg.audio_device);
         mpv.set("audio-channels", cfg.channels());
         mpv.set("sub-scale", &cfg.sub_scale.to_string());
-        // `append` takes one header literally, so commas inside it are safe.
-        mpv.command(&["change-list", "http-header-fields", "append", &format!("Authorization: {}", api.auth())])?;
         let (a, o) = (api.clone(), opts.clone());
         Ok(Self {
             mpv,
@@ -162,6 +162,7 @@ impl Player {
             asking: false,
             episodes: None,
             last_report: 0.0,
+            reporting: None,
             last_poll: 0.0,
             settled: 0.0,
             sub_pref_until: 0.0,
@@ -189,7 +190,7 @@ impl Player {
         }
         let (api, pos, paused) = (self.api.clone(), self.pos, self.paused);
         self.last_report = self.clock;
-        Some(Load::start(move || api.report(what, &plan, pos, paused)))
+        Some(Load::queued(move || api.report(what, &plan, pos, paused)))
     }
     pub fn exit(&mut self) -> Out {
         let l = self.report(Report::Stop);
@@ -311,6 +312,8 @@ impl Player {
     pub fn update(&mut self, inputs: &[In], dt: f32, cfg: &mut Config) -> Out {
         self.clock += dt as f64;
         if self.plan.poll() {
+            // Whatever is still waiting is about the title before.
+            self.mpv.poll();
             if let Some(p) = self.plan.ok() {
                 let start = self.start_at.unwrap_or_else(|| p.item.position());
                 self.dur = p.item.duration();
@@ -325,7 +328,20 @@ impl Player {
                 self.mpv.set("slang", if off { "" } else { &self.opts.sub_lang });
                 self.mpv.set("sub-delay", &format!("{:.1}", self.sub_delay));
                 let url = self.api.stream_url(p);
-                if let Err(e) = self.mpv.command(&["loadfile", &url]) {
+                // The original file could be a playlist made to send the sign-in
+                // to someone else, so mpv must not follow anything inside it. A
+                // converted stream is a playlist, but the server's own; its
+                // addresses carry the sign-in, and it gets no header.
+                self.mpv.set("access-references", if p.converted { "yes" } else { "no" });
+                self.mpv.set("http-header-fields", "");
+                let ready = if p.converted {
+                    Ok(())
+                } else {
+                    // `append` takes one header literally, so commas inside it are safe.
+                    let h = format!("Authorization: {}", self.api.auth());
+                    self.mpv.command(&["change-list", "http-header-fields", "append", &h])
+                };
+                if let Err(e) = ready.and_then(|_| self.mpv.command(&["loadfile", &url])) {
                     self.error = Some(e.to_string());
                 }
             } else {
@@ -333,6 +349,9 @@ impl Player {
             }
         }
         for e in self.mpv.poll() {
+            if self.plan.pending() {
+                continue;
+            }
             match e {
                 Ev::Loaded => {
                     self.loaded = true;
@@ -401,8 +420,9 @@ impl Player {
         if self.undo.is_some_and(|u| u.1 < self.clock) {
             self.undo = None;
         }
-        if self.started && self.clock - self.last_report > 10.0 {
-            self.report(Report::Progress);
+        let answered = self.reporting.as_mut().is_none_or(|l| l.poll() || !l.pending());
+        if self.started && self.clock - self.last_report > 10.0 && answered {
+            self.reporting = self.report(Report::Progress);
         }
 
         if !inputs.is_empty() {
@@ -663,7 +683,8 @@ impl Player {
         // The largest one up to 480 px wide is sharp enough for the strip.
         let best = sizes.iter().filter(|(_, t)| t.width <= 480).max_by_key(|(_, t)| t.width);
         best.or_else(|| sizes.iter().next()).map(|(k, t)| (k.as_str(), t)).filter(|(_, t)| {
-            t.interval > 0 && t.thumbnail_count > 0 && t.tile_width > 0 && t.tile_height > 0
+            let fits = |n: u32, size: u32| n > 0 && size > 0 && n.checked_mul(size).is_some_and(|px| px <= max_side());
+            t.interval > 0 && t.thumbnail_count > 0 && fits(t.tile_width, t.width) && fits(t.tile_height, t.height)
         })
     }
 
@@ -1007,6 +1028,8 @@ impl Player {
         let list = e.list.ok().map_or(&[][..], |v| v);
         match k {
             Key::B => self.episodes = None,
+            // The place in the list is not known before it has loaded.
+            Key::Left | Key::Right if e.at == usize::MAX => {}
             Key::Left => e.at = e.at.saturating_sub(1),
             Key::Right => e.at = (e.at + 1).min(list.len().saturating_sub(1)),
             Key::A => {
@@ -1206,7 +1229,7 @@ impl Player {
         let b = self.bar_rect(ui);
         let f = if self.dur > 0.0 { (s.target / self.dur) as f32 } else { 0.0 };
         let Some((name, t)) = self.trickplay() else {
-            let c = pos2((b.left() + b.width() * f).clamp(MARGIN + 60.0, ui.w - MARGIN - 60.0), b.top() - 74.0);
+            let c = pos2((b.left() + b.width() * f).min(ui.w - MARGIN - 60.0).max(MARGIN + 60.0), b.top() - 74.0);
             ui.fill(Rect::from_center_size(c, vec2(140.0, 58.0)), 10.0, WHITE);
             ui.text(c - vec2(0.0, 18.0), 0.5, &clock(s.target), 30.0, Heavy, BG);
             ui.hints(&[(Glyph::A, "Play from here"), (Glyph::B, "Cancel")]);

@@ -27,6 +27,10 @@ pub struct Config {
     pub ask_after: u32,
     /// Language last used to look for subtitles online.
     pub find_lang: String,
+    /// Look for a new version at the start and offer it.
+    pub auto_update: bool,
+    /// A version the viewer said no to; only offered again when asked for.
+    pub declined: String,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -45,6 +49,8 @@ impl Default for Config {
             auto_skip: false,
             ask_after: 3,
             find_lang: String::new(),
+            auto_update: true,
+            declined: String::new(),
         }
     }
 }
@@ -58,6 +64,25 @@ pub fn dir() -> PathBuf {
             .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".config")))
     };
     base.unwrap_or_else(|| ".".into()).join("couchfin")
+}
+/// The settings folder, closed to other users of the computer.
+fn make_dir() -> std::io::Result<()> {
+    std::fs::create_dir_all(dir())?;
+    #[cfg(unix)]
+    std::fs::set_permissions(dir(), std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    Ok(())
+}
+/// A new, empty file in the settings folder that only its owner can read.
+pub fn private_file(name: &str) -> std::io::Result<std::fs::File> {
+    make_dir()?;
+    let p = dir().join(name);
+    // An older file could have looser permissions.
+    let _ = std::fs::remove_file(&p);
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o.open(p)
 }
 fn path() -> PathBuf {
     dir().join("config.json")
@@ -78,20 +103,18 @@ impl Config {
         c
     }
     /// The file holds an access token, so only the owner may read it.
-    pub fn save(&self) {
+    pub fn save(&self) -> bool {
         let p = path();
         let write = || -> std::io::Result<()> {
-            std::fs::create_dir_all(p.parent().unwrap())?;
-            let tmp = p.with_extension("tmp");
-            let mut o = std::fs::OpenOptions::new();
-            o.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-            std::io::Write::write_all(&mut o.open(&tmp)?, &serde_json::to_vec_pretty(self).unwrap())?;
-            std::fs::rename(&tmp, &p)
+            std::io::Write::write_all(&mut private_file("config.tmp")?, &serde_json::to_vec_pretty(self).unwrap())?;
+            std::fs::rename(p.with_extension("tmp"), &p)
         };
-        if let Err(e) = write() {
-            eprintln!("could not save settings: {e}");
+        match write() {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("could not save settings: {e}");
+                false
+            }
         }
     }
 }

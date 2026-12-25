@@ -1,0 +1,31 @@
+Where the source code of everything in this package is
+======================================================
+
+Couchfin            https://github.com/IceLark8/couchfin (the tag of this version)
+Rust crates         https://crates.io, names and versions in rust-crates.txt
+Font Inter          https://github.com/rsms/inter
+
+Linux, folder lib: libmpv.so.2 is built unchanged by packaging/build-libmpv.sh in
+the Couchfin source code from
+  dav1d-1.5.5
+  ffmpeg-n8.1.4
+  libass-0.17.5
+  libplacebo-v7.387.0
+  mpv-v0.42.0
+  nv-n13.0.19.1
+
+  https://github.com/mpv-player/mpv           https://github.com/FFmpeg/FFmpeg
+  https://github.com/haasn/libplacebo         https://github.com/libass/libass
+  https://github.com/videolan/dav1d           https://github.com/FFmpeg/nv-codec-headers
+The other libraries there are unchanged copies from Ubuntu 24.04. Their source is
+at https://packages.ubuntu.com under source packages fribidi, libunibreak, openssl,
+libdisplay-info, libxss and libxpresent.
+
+Windows: libmpv-2.dll is the unchanged build mpv-dev-x86_64-20261108-git-55d3feb45c
+from https://sourceforge.net/projects/mpv-player-windows/files/libmpv/, made with
+https://github.com/shinchiro/mpv-winbuild-cmake from mpv commit 55d3feb45c and FFmpeg
+commit 1ddef7d76. That project lists every library inside it, all under licences
+that fit the GPL, version 3.
+
+If you can't get the source of a part under the GPL or LGPL from these places, ask at
+https://github.com/IceLark8/couchfin/issues and it will be provided.
