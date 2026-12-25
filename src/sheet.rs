@@ -46,10 +46,21 @@ impl Col {
 pub struct Sheet {
     pub cols: Vec<Col>,
     pub col: usize,
+    /// Tells this sheet's scrolling from the one before.
+    id: u64,
 }
 impl Sheet {
     pub fn new(cols: Vec<Col>) -> Self {
-        Self { cols, col: 0 }
+        Self { cols, col: 0, id: next_id() }
+    }
+    /// Move to a row the mouse is over.
+    pub fn point(&mut self, col: usize, row: usize) -> bool {
+        let ok = self.cols.get(col).is_some_and(|c| row < c.rows.len());
+        if ok {
+            self.col = col;
+            self.cols[col].at = row;
+        }
+        ok
     }
     /// Moves around; returns the column and row that A was pressed on.
     pub fn key(&mut self, k: Key) -> Option<(Kind, usize)> {
@@ -69,18 +80,23 @@ impl Sheet {
         None
     }
     pub fn draw(&self, ui: &mut Ui) {
+        ui.cover(Some(Key::B));
         let top = ui.h - 600.0;
+        // A click beside the rows does nothing; one above the sheet closes it.
+        ui.spot(rect(0.0, top - 50.0, ui.w, 650.0), Spot::Nothing);
         let mut x = MARGIN;
         for (n, c) in self.cols.iter().enumerate() {
             ui.text(pos2(x + 24.0, top), 0.0, c.title, 32.0, Heavy, if self.col == n { ink() } else { dim() });
             let view = rect(x - 12.0, top + 60.0, c.width + 24.0, 446.0);
-            let scroll = ui.ease(("sheet", c.title), (c.at as f32 - 4.0).max(0.0) * 62.0, 18.0);
+            let max = c.rows.len() as f32 * 62.0 + 10.0 - view.height();
+            let scroll = ui.scroll(("sheet", self.id, n), (c.at as f32 - 4.0).max(0.0) * 62.0, max, 18.0, view, 124.0);
             ui.clip(view, |ui| {
                 for (i, l) in c.rows.iter().enumerate() {
                     let r = rect(x, top + 68.0 + i as f32 * 62.0 - scroll, c.width, 56.0);
                     if r.bottom() < view.top() || r.top() > view.bottom() {
                         continue;
                     }
+                    ui.spot(r.expand(3.0), Spot::Sheet(n, i));
                     let on = ui.ease(("sheet-row", c.title, i), (self.col == n && c.at == i) as u8 as f32, 24.0);
                     ui.fill(r, 10.0, alpha(ink(), on));
                     let fg = ink().lerp_to_gamma(paper(), on);

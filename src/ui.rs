@@ -1,13 +1,14 @@
 //! Drawing helpers on top of egui's painter. The canvas is always 1080 points
 //! high, so sizes below read as pixels on a 1080p TV and scale up on 4K.
 use crate::api::Api;
+use crate::input::{Drag, In, Key, Mouse};
 use crate::load::mark_dirty;
 use egui::epaint::{Mesh, PathShape, RectShape, StrokeKind, Vertex};
 use egui::text::{LayoutJob, TextFormat};
 use egui::*;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 
 pub const BG: Color32 = Color32::from_rgb(11, 11, 15);
@@ -88,6 +89,37 @@ pub enum Pad {
     PlayStation,
     Keyboard,
 }
+/// Things on screen that the mouse can point at, noted down while drawing.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Spot {
+    /// The same as pressing this key.
+    Key(Key),
+    /// Stops clicks from reaching what is behind.
+    Nothing,
+    Nav(usize),
+    Row(usize),
+    /// Row and place in a home row.
+    Card(usize, usize),
+    Cell(usize),
+    Osk(usize, usize),
+    Sheet(usize, usize),
+    Btn(usize),
+    Season(usize),
+    Episode(usize),
+    Similar(usize),
+    /// Moves a scrolling row by so many points.
+    Slide(u64, f32),
+    Bar,
+    Skip,
+    Film,
+    Leave,
+}
+/// A number no one else has, for telling scroll positions apart.
+pub fn next_id() -> u64 {
+    static N: AtomicU64 = AtomicU64::new(0);
+    N.fetch_add(1, Ordering::Relaxed)
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Glyph {
     A,
@@ -231,6 +263,18 @@ pub struct Ui {
     anims: HashMap<u64, (f32, u64)>,
     images: Images,
     back: Backdrop,
+    /// The mouse was used last, not the controller or keyboard.
+    pub mouse: bool,
+    pub pointer: Pos2,
+    pub over: Option<Spot>,
+    moved: f64,
+    /// Where the mouse was when it was put aside, so that a nudge does not count.
+    rest: Option<Pos2>,
+    drag: Option<Rect>,
+    wheel: Vec2,
+    spots: Vec<(Rect, Spot)>,
+    /// Where each list is scrolled to, and how far it goes.
+    scrolls: HashMap<u64, (f32, f32)>,
 }
 
 fn key(k: impl Hash) -> u64 {
@@ -277,6 +321,168 @@ impl Ui {
             anims: HashMap::new(),
             images: Images::new(),
             back: Backdrop::default(),
+            mouse: false,
+            pointer: Pos2::ZERO,
+            over: None,
+            moved: f64::MIN,
+            rest: None,
+            drag: None,
+            wheel: Vec2::ZERO,
+            spots: vec![],
+            scrolls: HashMap::new(),
+        }
+    }
+
+    // ---- mouse ----
+    /// Something to point at. Later ones lie on top of earlier ones.
+    pub fn spot(&mut self, r: Rect, s: Spot) {
+        let r = r.intersect(self.p.clip_rect());
+        if r.is_positive() && self.p.opacity() > 0.5 {
+            self.spots.push((r, s));
+        }
+    }
+    /// A window opens over everything drawn so far; `outside` is what a click
+    /// beside it does.
+    pub fn cover(&mut self, outside: Option<Key>) {
+        self.spots.clear();
+        self.spot(rect(0.0, 0.0, self.w, self.h), outside.map_or(Spot::Nothing, Spot::Key));
+    }
+    fn hit(&self) -> Option<(Rect, Spot)> {
+        self.spots.iter().rev().find(|s| s.0.contains(self.pointer)).copied()
+    }
+    /// Turns mouse events into inputs, using what was on screen last. `px` is
+    /// pixels per window unit. True when full screen should be switched.
+    pub fn mouse_input(&mut self, raw: Vec<Mouse>, out: &mut Vec<In>, px: f32, now: f64) -> bool {
+        if out.iter().any(|i| matches!(i, In::Key(..))) {
+            self.mouse = false;
+            self.over = None;
+            self.rest = Some(self.pointer);
+        }
+        let mut full = false;
+        for m in raw {
+            if !matches!(m, Mouse::Move(..)) {
+                (self.mouse, self.moved) = (true, now);
+            }
+            match m {
+                Mouse::Move(x, y) => {
+                    self.pointer = pos2(x as f32, y as f32) * px / self.ppp;
+                    // The first position is only where the mouse has been lying.
+                    let from = *self.rest.get_or_insert(self.pointer);
+                    if !self.mouse && from.distance(self.pointer) < 8.0 {
+                        continue;
+                    }
+                    (self.mouse, self.moved) = (true, now);
+                    out.push(In::Moved);
+                    if let Some(r) = self.drag {
+                        out.push(In::Bar(Drag::Move, self.along(r)));
+                    }
+                }
+                Mouse::Down(twice) => match self.hit() {
+                    Some((_, Spot::Key(k))) => out.push(In::Key(k, 0)),
+                    Some((_, Spot::Nothing)) | None => {}
+                    Some((_, Spot::Slide(id, by))) => {
+                        if let Some(s) = self.scrolls.get_mut(&id) {
+                            s.0 = (s.0 + by).clamp(0.0, s.1);
+                        }
+                        mark_dirty();
+                    }
+                    Some((r, Spot::Bar)) => {
+                        self.drag = Some(r);
+                        out.push(In::Bar(Drag::Start, self.along(r)));
+                    }
+                    Some((_, s)) => {
+                        full ^= twice && s == Spot::Film;
+                        out.push(In::Click(s));
+                    }
+                },
+                Mouse::Up => {
+                    if let Some(r) = self.drag.take() {
+                        out.push(In::Bar(Drag::End, self.along(r)));
+                    }
+                }
+                Mouse::Back => out.push(In::Key(Key::B, 0)),
+                Mouse::Wheel(x, y) => {
+                    self.wheel += vec2(x, y);
+                    mark_dirty();
+                }
+            }
+        }
+        if self.mouse && self.drag.is_none() {
+            // Also when the page moved under a mouse lying still.
+            let over = self.hit().map(|h| h.1);
+            if over != self.over {
+                self.over = over;
+                out.extend(over.map(In::Over));
+                mark_dirty();
+            }
+        }
+        full
+    }
+    fn along(&self, r: Rect) -> f32 {
+        ((self.pointer.x - r.left()) / r.width()).clamp(0.0, 1.0)
+    }
+    /// Whether to show the pointer; over a film it goes away when left alone.
+    pub fn pointer_shown(&self, film: bool, now: f64) -> bool {
+        self.mouse && (!film || now - self.moved < 3.5)
+    }
+    /// How far a list is scrolled. Keys keep the chosen place in view, which is
+    /// `want`. The mouse only scrolls with its wheel, `step` points at a time:
+    /// if pointing at things moved them, the list would run away from it.
+    pub fn scroll(&mut self, k: impl Hash, want: f32, max: f32, speed: f32, area: Rect, step: f32) -> f32 {
+        let turn = if self.mouse && area.contains(self.pointer) { std::mem::take(&mut self.wheel.y) } else { 0.0 };
+        self.scroll_by(key(k), want, max, speed, -turn * step)
+    }
+    /// The same for a row that goes sideways. Call `arrows` after drawing it.
+    pub fn scroll_x(&mut self, k: impl Hash, want: f32, max: f32, speed: f32, area: Rect, step: f32) -> f32 {
+        let turn = if self.mouse && area.contains(self.pointer) { std::mem::take(&mut self.wheel.x) } else { 0.0 };
+        self.scroll_by(key(k), want, max, speed, turn * step)
+    }
+    fn scroll_by(&mut self, id: u64, want: f32, max: f32, speed: f32, by: f32) -> f32 {
+        let max = max.max(0.0);
+        let s = self.scrolls.entry(id).or_insert((want, max));
+        *s = if self.mouse { ((s.0 + by).clamp(0.0, max), max) } else { (want, max) };
+        let to = s.0;
+        self.ease(("scroll", id), to, speed)
+    }
+    /// Buttons at both ends of a sideways row, while the mouse is on it.
+    pub fn arrows(&mut self, k: impl Hash, area: Rect) {
+        let id = key(k);
+        let Some(&(at, max)) = self.scrolls.get(&id) else { return };
+        if !self.mouse || !area.contains(self.pointer) {
+            return;
+        }
+        let page = (self.w - MARGIN * 2.0) * 0.8;
+        for (on, x, dir) in [(at > 1.0, MARGIN / 2.0, -1.0), (at < max - 1.0, self.w - MARGIN / 2.0, 1.0)] {
+            if !on {
+                continue;
+            }
+            let (c, s) = (pos2(x, area.center().y), Spot::Slide(id, page * dir));
+            self.round_button(c, dir, s);
+        }
+    }
+    /// A round button with an arrow pointing left (-1) or right (1).
+    fn round_button(&mut self, c: Pos2, dir: f32, s: Spot) {
+        let on = self.over == Some(s);
+        self.spot(Rect::from_center_size(c, vec2(84.0, 84.0)), s);
+        self.p.circle_filled(c, 32.0, if on { ink() } else { panel() });
+        let pts = vec![c + vec2(-5.0 * dir, -12.0), c + vec2(7.0 * dir, 0.0), c + vec2(-5.0 * dir, 12.0)];
+        self.line(pts, 4.5, if on { paper() } else { ink() });
+    }
+    /// A way back for the mouse, which has no B button.
+    pub fn back_button(&mut self, y: f32, s: Spot) {
+        if self.mouse {
+            self.round_button(pos2(MARGIN / 2.0, y), -1.0, s);
+        }
+    }
+    /// What a button is called on whatever is in use.
+    pub fn name(&self, g: Glyph) -> &'static str {
+        match (self.pad, g) {
+            (Pad::Keyboard, Glyph::B) => "Esc",
+            (Pad::PlayStation, Glyph::B) => "Circle",
+            (_, Glyph::B) => "B",
+            (Pad::PlayStation, Glyph::X) => "Square",
+            (_, Glyph::X) => "X",
+            _ => "the button",
         }
     }
 
@@ -294,10 +500,16 @@ impl Ui {
         self.ctx.begin_pass(input);
         (self.now, self.dt, self.moving) = (now, dt, false);
         self.frame += 1;
+        self.spots.clear();
         self.p = self.ctx.layer_painter(LayerId::background());
         self.images.collect(&self.ctx, now, self.frame);
         let f = self.frame;
         self.anims.retain(|_, a| a.1 + 120 > f);
+    }
+
+    /// A turn of the wheel over nothing that scrolls is forgotten.
+    pub fn end(&mut self) {
+        self.wheel = Vec2::ZERO;
     }
 
     /// Move smoothly towards `target`; the first call starts there.
@@ -649,12 +861,13 @@ impl Ui {
         }
     }
     /// Controller hints, right-aligned along the bottom edge.
-    pub fn hints(&self, items: &[(Glyph, &str)]) {
+    pub fn hints(&mut self, items: &[(Glyph, &str)]) {
         let mut widths = vec![];
         for (_, s) in items {
             widths.push(self.layout(s, 22.0, Regular, dim(), 600.0, 1).size().x);
         }
-        let glyph_w = |g: Glyph| match (self.pad, g) {
+        let pad = self.pad;
+        let glyph_w = |g: Glyph| match (pad, g) {
             (Pad::Keyboard, Glyph::X | Glyph::Y) => 38.0,
             (Pad::Keyboard, Glyph::Shoulders) => 128.0,
             (Pad::Keyboard, _) => 66.0,
@@ -664,6 +877,17 @@ impl Ui {
         let total: f32 = items.iter().zip(&widths).map(|((g, _), w)| glyph_w(*g) + w + 34.0).sum::<f32>() - 34.0;
         let (mut x, y) = (self.w - MARGIN - total, self.h - 46.0);
         for ((g, s), w) in items.iter().zip(widths) {
+            let k = match g {
+                Glyph::A => Some(Key::A),
+                Glyph::B => Some(Key::B),
+                Glyph::X => Some(Key::X),
+                Glyph::Y => Some(Key::Y),
+                Glyph::Start => Some(Key::Start),
+                Glyph::Shoulders => None,
+            };
+            if let Some(k) = k {
+                self.spot(rect(x - 10.0, y - 28.0, glyph_w(*g) + w + 24.0, 56.0), Spot::Key(k));
+            }
             self.glyph(*g, pos2(x + 16.0, y));
             x += glyph_w(*g);
             self.text(pos2(x + 4.0, y - 13.0), 0.0, s, 22.0, Regular, dim());

@@ -1,6 +1,6 @@
 # Couchfin
 
-A Jellyfin client for a controller and a sofa. Rust, SDL2 (window, controllers), OpenGL through
+A Jellyfin client for a controller and a sofa. Keyboard and mouse work too. Rust, SDL2 (window, controllers), OpenGL through
 egui's painter (interface) and libmpv (video). One code base for Linux and Windows.
 
 - `src/app.rs` screens and navigation, `src/player.rs` playback screen, `src/ui.rs` drawing helpers

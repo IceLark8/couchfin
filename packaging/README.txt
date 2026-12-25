@@ -23,6 +23,14 @@ CONTROLS
     Options (on screen) has speed, picture, quality, versions and chapters
     Menu         play/pause               Tab or Space
   F11 leaves or enters full screen. Ctrl+Q quits.
+  If the controller switches off or disconnects, the film keeps playing.
+
+MOUSE
+  Point at anything to select it and click to open it. The wheel scrolls, and
+  the arrows at the ends of a row turn it. The right button goes back.
+  In the player, move the mouse for the buttons. Point at the time bar for a
+  preview, click or drag it to go there. A double click on the film switches
+  full screen. The pointer hides by itself.
 
 SOUND
   Settings > Sound output picks the speakers and plays a test sound. The same

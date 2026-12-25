@@ -101,6 +101,14 @@ impl Osk {
             _ => OskEvent::None,
         }
     }
+    /// Move to a key the mouse is over.
+    pub fn point(&mut self, row: usize, col: usize) -> bool {
+        let ok = row < 5 && col < self.len(row);
+        if ok {
+            (self.row, self.col) = (row, col);
+        }
+        ok
+    }
     pub fn draw(&self, ui: &mut Ui, x: f32, y: f32, w: f32, active: bool, placeholder: &str) {
         let field = rect(x, y, w, 76.0);
         ui.fill(field, 10.0, tint(26));
@@ -126,6 +134,7 @@ impl Osk {
                 let on = active && self.row == r && self.col == c;
                 let t = ui.ease(("osk", self.layout, r, c), on as u8 as f32, 26.0);
                 let k = rect(x + c as f32 * (kw + gap), y + 96.0 + r as f32 * 72.0, kw, 64.0);
+                ui.spot(k.expand(gap / 2.0), Spot::Osk(r, c));
                 let lit = r == 4 && c == 0 && self.shift;
                 ui.fill(k.expand(t * 3.0), 9.0, tint(if lit { 90 } else { 26 }).lerp_to_gamma(ink(), t));
                 let fg = ink().lerp_to_gamma(paper(), t);

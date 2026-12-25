@@ -87,7 +87,7 @@ fn run() -> Result<bool> {
     let mut test = testpad::TestPad::from_env();
 
     let (start, mut last, mut drawn) = (Instant::now(), Instant::now(), Instant::now());
-    let mut awake = false;
+    let (mut awake, mut pointer) = (false, false);
     let mut size = (0, 0);
     loop {
         #[cfg(feature = "testpad")]
@@ -104,14 +104,25 @@ fn run() -> Result<bool> {
             let to = if window.fullscreen_state() == FullscreenType::Off { FullscreenType::Desktop } else { FullscreenType::Off };
             let _ = window.set_fullscreen(to);
         }
-        let inputs = input.take();
+        let mut inputs = input.take();
         let now = Instant::now();
+        let secs = (now - start).as_secs_f64();
+        // Mouse positions are in window units, which can be larger than pixels.
+        let scale = window.drawable_size().0 as f32 / window.size().0.max(1) as f32;
+        if ui.mouse_input(std::mem::take(&mut input.mouse), &mut inputs, scale, secs) {
+            input.toggle_fullscreen = true;
+        }
         let dt = (now - last).as_secs_f32().min(0.1);
         last = now;
         let had_input = !inputs.is_empty();
         app.update(&inputs, dt);
         if input.quit || app.quit {
             break;
+        }
+        let film = app.player.as_ref().is_some_and(|p| p.playing());
+        if ui.pointer_shown(film, secs) != pointer {
+            pointer = !pointer;
+            sdl.mouse().show_cursor(pointer);
         }
         // Keep the TV awake only while something is playing.
         let playing = app.player.as_ref().is_some_and(|p| p.playing());
@@ -134,8 +145,9 @@ fn run() -> Result<bool> {
         let fdt = (now - drawn).as_secs_f32().min(0.05);
         drawn = now;
         ui.pad = input.pad;
-        ui.begin(px, (now - start).as_secs_f64(), fdt);
+        ui.begin(px, secs, fdt);
         app.draw(&mut ui);
+        ui.end();
         let mut out = ui.ctx.end_pass();
         let prims = ui.ctx.tessellate(out.shapes, out.pixels_per_point);
 

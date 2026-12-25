@@ -1,7 +1,7 @@
 //! Playback screen: video underneath, couch-style controls on top.
 use crate::api::{Api, Item, PlayOpts, PlayPlan, RemoteSub, Report, Segment, Stream, TICKS, Trickplay};
 use crate::config::Config;
-use crate::input::{In, Key};
+use crate::input::{Drag, In, Key};
 use crate::load::Load;
 use crate::mpv::{Ev, Mpv};
 use crate::sheet::{Col, Kind, Row, Sheet};
@@ -498,11 +498,44 @@ impl Player {
                 return None;
             }
             In::PadLost => {
-                // Batteries die mid-film; do not let it run on without its viewer.
-                if self.playing() {
-                    self.set_pause(true);
-                    self.show();
+                // Controllers switch themselves off to save power, so the film goes
+                // on. Only a search for a spot ends, because it holds the film.
+                if self.scrub.is_some() {
+                    self.scrub_key((Key::B, 0));
                 }
+                if self.loaded {
+                    self.notice = Some(("Controller disconnected".into(), self.clock + 4.0));
+                }
+                return None;
+            }
+            In::Moved => {
+                self.idle = 0.0;
+                self.paused_for = 0.0;
+                if self.loaded && !self.timing && !self.asking {
+                    self.controls = true;
+                }
+                return None;
+            }
+            In::Over(s) => {
+                self.point(*s);
+                return None;
+            }
+            In::Click(Spot::Leave) => return Some(self.exit()),
+            In::Click(Spot::Skip) => {
+                self.skip();
+                return None;
+            }
+            In::Click(Spot::Film) => {
+                if self.scrub.is_some() {
+                    self.scrub_key((Key::A, 0));
+                } else {
+                    self.toggle();
+                }
+                return None;
+            }
+            In::Click(s) if self.point(*s) => (Key::A, 0),
+            In::Bar(d, f) => {
+                self.drag(*d, *f);
                 return None;
             }
             _ => return None,
@@ -641,6 +674,46 @@ impl Player {
             && let Some(id) = self.next_id() {
                 self.switch(id);
             }
+    }
+
+    // ---- mouse ----
+    /// Focus what the mouse is over. True if a click should then press it.
+    fn point(&mut self, s: Spot) -> bool {
+        match s {
+            Spot::Sheet(c, r) => return self.sheet.as_mut().is_some_and(|s| s.point(c, r)),
+            Spot::Episode(i) => {
+                let Some(e) = self.episodes.as_mut().filter(|e| e.list.ok().is_some_and(|l| i < l.len())) else { return false };
+                e.at = i;
+            }
+            Spot::Cell(i) => {
+                let Some(f) = self.find.as_mut().filter(|f| f.list.ok().is_some_and(|l| i < l.len())) else { return false };
+                f.at = i;
+            }
+            Spot::Btn(i) if i < self.buttons().len() => (self.btn, self.on_bar) = (i, false),
+            Spot::Bar => {
+                self.on_bar = true;
+                return false;
+            }
+            _ => return false,
+        }
+        true
+    }
+    fn drag(&mut self, d: Drag, f: f32) {
+        let to = (f as f64 * self.dur).min((self.dur - 2.0).max(0.0));
+        self.idle = 0.0;
+        if d == Drag::Start && self.loaded && self.scrub.is_none() {
+            self.scrub = Some(Scrub { target: to, was_paused: self.paused });
+            self.mpv.set("pause", "yes");
+        }
+        let Some(s) = &mut self.scrub else { return };
+        s.target = to;
+        if d == Drag::End {
+            // Unlike with a controller, a click on the bar leaves a paused film paused.
+            let was = s.was_paused;
+            self.scrub = None;
+            self.seek(to);
+            self.mpv.set("pause", if was { "yes" } else { "no" });
+        }
     }
 
     // ---- scrubbing ----
@@ -1081,6 +1154,7 @@ impl Player {
                 ui.fill(rect(0.0, 0.0, w, h), 0.0, alpha(shade(70), c));
             }
         }
+        ui.spot(rect(0.0, 0.0, w, h), Spot::Film);
         if s > 0.0 {
             ui.fill(rect(0.0, 0.0, w, h), 0.0, alpha(shade(110), s));
             ui.grad_v(rect(0.0, h - 900.0, w, 900.0), CLEAR, alpha(shade(250), s));
@@ -1097,6 +1171,12 @@ impl Player {
         }
         if c > 0.0 && !scrubbing {
             ui.with_alpha(c, |ui| self.draw_buttons(ui));
+        }
+        if c > 0.5 && !scrubbing && ui.over == Some(Spot::Bar) {
+            self.draw_peek(ui);
+        }
+        if c > 0.5 && !sheet {
+            ui.back_button(86.0, Spot::Leave);
         }
         if !sheet && !scrubbing && !self.asking {
             self.draw_skip(ui, &plan, c);
@@ -1127,6 +1207,9 @@ impl Player {
             };
             let r = Rect::from_center_size(pos2(w / 2.0, 130.0), vec2(620.0, 100.0));
             ui.fill(r, 16.0, Color32::from_rgba_unmultiplied(24, 24, 30, 240));
+            ui.cover(None);
+            ui.spot(Rect::from_min_max(r.min, pos2(r.left() + 100.0, r.bottom())), Spot::Key(Key::Left));
+            ui.spot(Rect::from_min_max(pos2(r.right() - 100.0, r.top()), r.max), Spot::Key(Key::Right));
             ui.text(pos2(r.left() + 40.0, r.center().y - 22.0), 0.0, "‹", 36.0, Heavy, WHITE);
             ui.text(pos2(r.right() - 40.0, r.center().y - 22.0), 1.0, "›", 36.0, Heavy, WHITE);
             ui.text(r.center() - vec2(0.0, 18.0), 0.5, &at, 29.0, Semi, WHITE);
@@ -1135,6 +1218,7 @@ impl Player {
         }
         if self.asking {
             ui.fill(rect(0.0, 0.0, w, h), 0.0, shade(225));
+            ui.cover(None);
             ui.text(pos2(w / 2.0, h * 0.36), 0.5, "Are you still watching?", 58.0, Heavy, WHITE);
             if let Some(n) = &plan.next {
                 let s = format!("Next: {}", n.episode_label());
@@ -1178,6 +1262,7 @@ impl Player {
             let x = b.left() + b.width() * (self.pos / self.dur) as f32;
             ui.fill(rect(x - 1.5, b.top() - 6.0, 3.0, b.height() + 12.0), 1.0, DIM);
         }
+        ui.spot(Rect::from_min_max(pos2(b.left(), b.top() - 26.0), pos2(b.right(), b.bottom() + 18.0)), Spot::Bar);
         let k = pos2(b.left() + b.width() * f, b.center().y);
         ui.p.circle_filled(k, 11.0 + t * 5.0, if t > 0.5 { WHITE } else { ACCENT });
         ui.text(pos2(ui.w - MARGIN, b.center().y - 16.0), 1.0, &clock(self.dur - shown), 27.0, Semi, WHITE);
@@ -1203,6 +1288,7 @@ impl Player {
             let t = ui.ease(("pb", i), on(i), 20.0);
             let (icon, label) = look(*b);
             let c = pos2(x, y);
+            ui.spot(Rect::from_center_size(c, vec2(96.0, 96.0)), Spot::Btn(i));
             ui.p.circle_filled(c, 38.0 + t * 3.0, Color32::from_white_alpha((t * 255.0) as u8));
             ui.icon(icon, c, if *b == Btn::Play { 36.0 } else { 40.0 }, WHITE.lerp_to_gamma(BG, t));
             if t > 0.05 {
@@ -1217,11 +1303,38 @@ impl Player {
             let fg = WHITE.lerp_to_gamma(BG, t);
             let g = ui.layout(label, 25.0, Semi, fg, 400.0, 1);
             let r = rect(x - g.size().x - 96.0, y - 33.0, g.size().x + 96.0, 66.0);
+            ui.spot(r.expand(5.0), Spot::Btn(i));
             ui.fill(r.expand(t * 3.0), 33.0, Color32::from_white_alpha((t * 255.0) as u8));
             ui.icon(icon, pos2(r.left() + 42.0, y), 32.0, fg);
             ui.p.galley(pos2(r.left() + 70.0, y - g.size().y / 2.0), g, fg);
             x = r.left() - 14.0;
         }
+    }
+    /// The time under the mouse, with its picture if there is one.
+    fn draw_peek(&self, ui: &mut Ui) {
+        let b = self.bar_rect(ui);
+        let f = ((ui.pointer.x - b.left()) / b.width()).clamp(0.0, 1.0);
+        let at = f as f64 * self.dur;
+        let mut y = b.top() - 74.0;
+        if let (Some((name, t)), Some(plan)) = (self.trickplay(), self.plan.ok()) {
+            let i = ((at * 1000.0 / t.interval as f64) as u32).min(t.thumbnail_count - 1);
+            let (iw, ih) = (320.0, 320.0 * t.height as f32 / t.width as f32);
+            let x = (b.left() + b.width() * f - iw / 2.0).min(ui.w - MARGIN - iw).max(MARGIN);
+            let (url, tile) = self.frame(plan, name, t, i);
+            ui.sprite(rect(x, b.top() - 40.0 - ih, iw, ih), &url, tile, 8.0, 1.0);
+            y = b.top() - 66.0;
+        }
+        let c = pos2((b.left() + b.width() * f).min(ui.w - MARGIN - 160.0).max(MARGIN + 160.0), y);
+        ui.fill(Rect::from_center_size(c, vec2(130.0, 42.0)), 8.0, WHITE);
+        ui.text(c - vec2(0.0, 16.0), 0.5, &clock(at), 26.0, Heavy, BG);
+    }
+    /// The sheet that holds preview frame `i`, and its place on it.
+    fn frame(&self, plan: &PlayPlan, name: &str, t: &Trickplay, i: u32) -> (String, Rect) {
+        let per = t.tile_width * t.tile_height;
+        let (sheet, k) = (i / per, i % per);
+        let (tw, th) = (t.width as f32, t.height as f32);
+        let tile = rect((k % t.tile_width) as f32 * tw, (k / t.tile_width) as f32 * th, tw, th);
+        (self.api.trickplay_url(plan, name, sheet), tile)
     }
     /// Row of preview frames around the scrub position, the chosen one larger.
     fn draw_strip(&self, ui: &mut Ui) {
@@ -1256,11 +1369,7 @@ impl Player {
             if r.right() < 0.0 || r.left() > ui.w {
                 continue;
             }
-            let per = t.tile_width * t.tile_height;
-            let (sheet, k) = (i as u32 / per, i as u32 % per);
-            let (tw, th) = (t.width as f32, t.height as f32);
-            let tile = rect((k % t.tile_width) as f32 * tw, (k / t.tile_width) as f32 * th, tw, th);
-            let url = self.api.trickplay_url(plan, name, sheet);
+            let (url, tile) = self.frame(plan, name, t, i as u32);
             ui.sprite(r, &url, tile, 8.0, 0.55 + 0.45 * big);
             if i == mid {
                 ui.ring(r.shrink(3.0), 6.0, big);
@@ -1274,13 +1383,16 @@ impl Player {
         let y = ui.h - 170.0 - controls * 130.0;
         if let Some((label, _)) = self.skippable() {
             let g = ui.layout(label, 28.0, Semi, WHITE, 500.0, 1);
-            ui.button(pos2(ui.w - MARGIN - g.size().x - 112.0, y), Some(Icon::Next), label, 1.0 - controls);
-            if controls > 0.5 {
-                ui.text(pos2(ui.w - MARGIN - g.size().x - 130.0, y + 20.0), 1.0, "Press X", 22.0, Regular, alpha(DIM, controls));
+            let over = ui.over == Some(Spot::Skip);
+            let bw = ui.button(pos2(ui.w - MARGIN - g.size().x - 112.0, y), Some(Icon::Next), label, if over { 1.0 } else { 1.0 - controls });
+            ui.spot(rect(ui.w - MARGIN - g.size().x - 112.0, y, bw, 68.0), Spot::Skip);
+            if controls > 0.5 && !ui.mouse {
+                ui.text(pos2(ui.w - MARGIN - g.size().x - 130.0, y + 20.0), 1.0, &format!("Press {}", ui.name(Glyph::X)), 22.0, Regular, alpha(DIM, controls));
             }
         } else if let (Some(_), Some(n)) = (self.credits(), &plan.next) {
             let r = rect(ui.w - MARGIN - 640.0, y - 110.0, 640.0, 180.0);
             ui.fill(r, 14.0, Color32::from_rgba_unmultiplied(24, 24, 30, 240));
+            ui.spot(r, Spot::Skip);
             let art = self.api.wide(n, ui.px(320.0));
             ui.image(rect(r.left() + 14.0, r.top() + 14.0, 270.0, 152.0), art.as_deref(), 8.0, 1.0);
             let x = r.left() + 306.0;
@@ -1293,7 +1405,7 @@ impl Player {
             if let Some(c) = self.countdown {
                 ui.bar(rect(x, r.bottom() - 26.0, 306.0, 6.0), 1.0 - (c / 10.0) as f32);
             }
-            if controls < 0.5 {
+            if controls < 0.5 || ui.over == Some(Spot::Skip) {
                 ui.ring(r.shrink(3.0), 11.0, 1.0);
             }
         }
@@ -1301,6 +1413,10 @@ impl Player {
     fn draw_find(&self, ui: &mut Ui) {
         let Some(f) = &self.find else { return };
         let (top, w) = (ui.h - 600.0, 1300.0);
+        ui.cover(Some(Key::B));
+        ui.spot(rect(0.0, top - 30.0, ui.w, 630.0), Spot::Nothing);
+        ui.spot(rect(MARGIN + w - 330.0, top - 6.0, 165.0, 60.0), Spot::Key(Key::Left));
+        ui.spot(rect(MARGIN + w - 165.0, top - 6.0, 175.0, 60.0), Spot::Key(Key::Right));
         ui.text(pos2(MARGIN, top), 0.0, "Find subtitles", 38.0, Heavy, WHITE);
         ui.text(pos2(MARGIN + w, top + 4.0), 1.0, &format!("‹  {}  ›", language(FIND_LANGS[f.lang])), 30.0, Semi, WHITE);
         let say = |s: &str| {
@@ -1311,9 +1427,13 @@ impl Player {
                 say("Nothing found in this language. If that is always so, the server may have no subtitle service set up.");
             }
             (Some(l), _) => {
-                let first = f.at.saturating_sub(4);
+                let view = rect(MARGIN, top + 64.0, w, 440.0);
+                let max = l.len() as f32 * 72.0 - 432.0;
+                let scroll = ui.scroll(("find", f.lang), f.at.saturating_sub(4) as f32 * 72.0, max, 18.0, view, 144.0);
+                let first = (scroll / 72.0).round() as usize;
                 for (i, s) in l.iter().enumerate().skip(first).take(6) {
                     let r = rect(MARGIN, top + 68.0 + (i - first) as f32 * 72.0, w, 64.0);
+                    ui.spot(r.expand(4.0), Spot::Cell(i));
                     let on = (i == f.at) as u8 as f32;
                     ui.fill(r, 10.0, alpha(WHITE, on));
                     let mut facts = vec![s.provider_name.clone().unwrap_or_default()];
@@ -1354,6 +1474,8 @@ impl Player {
         let Some(e) = &mut self.episodes else { return };
         e.list.poll();
         let top = ui.h - 560.0;
+        ui.cover(Some(Key::B));
+        ui.spot(rect(0.0, top - 30.0, ui.w, 590.0), Spot::Nothing);
         ui.text(pos2(MARGIN, top), 0.0, "Episodes", 38.0, Heavy, WHITE);
         let Some(list) = e.list.ok() else {
             match e.list.err() {
@@ -1375,12 +1497,14 @@ pub fn episode_row(ui: &mut Ui, api: &Api, list: &[Item], at: usize, active: boo
     let (cw, ch, gap) = (400.0, 225.0, 30.0);
     let first = list.first().map(|i| i.id.as_str()).unwrap_or("");
     let max = (list.len() as f32 * (cw + gap) - gap - (ui.w - MARGIN * 2.0)).max(0.0);
-    let scroll = ui.ease(("eps", first), (at as f32 * (cw + gap)).min(max), 14.0);
+    let area = rect(0.0, y, ui.w, ch);
+    let scroll = ui.scroll_x(("eps", first), (at as f32 * (cw + gap)).min(max), max, 14.0, area, cw + gap);
     for (i, e) in list.iter().enumerate() {
         let r = rect(MARGIN + i as f32 * (cw + gap) - scroll, y, cw, ch);
         if r.right() < -20.0 || r.left() > ui.w + 20.0 {
             continue;
         }
+        ui.spot(rect(r.left(), r.top(), cw + gap / 2.0, ch + 170.0), Spot::Episode(i));
         let t = ui.ease(("ep", first, i), (active && i == at) as u8 as f32, 18.0);
         let art = api.wide(e, ui.px(cw));
         ui.image(r, art.as_deref(), 10.0, 1.0);
@@ -1410,6 +1534,7 @@ pub fn episode_row(ui: &mut Ui, api: &Api, list: &[Item], at: usize, active: boo
         ui.text_max(pos2(r.left(), r.bottom() + 18.0), 0.0, &name, 26.0, Semi, c, cw - lw - 16.0);
         ui.para(pos2(r.left(), r.bottom() + 54.0), e.overview.as_deref().unwrap_or(""), 21.0, Regular, faint(), cw, 3);
     }
+    ui.arrows(("eps", first), area);
 }
 
 fn read_chapters(mpv: &Mpv) -> Vec<(f64, String)> {

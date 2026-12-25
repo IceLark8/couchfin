@@ -1,8 +1,9 @@
-//! Controller, keyboard and text input, reduced to a few navigation keys.
-use crate::ui::Pad;
+//! Controller, keyboard, mouse and text input, reduced to a few navigation keys.
+use crate::ui::{Pad, Spot};
 use sdl2::controller::{Axis, Button, GameController};
 use sdl2::event::Event;
 use sdl2::keyboard::{Keycode, Mod};
+use sdl2::mouse::MouseButton;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -29,6 +30,29 @@ pub enum In {
     Text(String),
     Erase,
     PadLost,
+    /// The mouse moved at all.
+    Moved,
+    /// The mouse is now over this.
+    Over(Spot),
+    Click(Spot),
+    /// Pressing, dragging and letting go on the time bar, as a fraction of it.
+    Bar(Drag, f32),
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Drag {
+    Start,
+    Move,
+    End,
+}
+/// The mouse as it comes from the system. `Ui` knows what is where.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Mouse {
+    Move(i32, i32),
+    /// True for the second press of a double click.
+    Down(bool),
+    Up,
+    Back,
+    Wheel(f32, f32),
 }
 
 struct Held {
@@ -42,6 +66,7 @@ pub struct Input {
     stick: [Option<Key>; 2],
     triggers: [bool; 2],
     out: Vec<In>,
+    pub mouse: Vec<Mouse>,
     pub pad: Pad,
     pub quit: bool,
     pub toggle_fullscreen: bool,
@@ -58,6 +83,7 @@ impl Input {
             stick: [None; 2],
             triggers: [false; 2],
             out: vec![],
+            mouse: vec![],
             pad: Pad::Xbox,
             quit: false,
             toggle_fullscreen: false,
@@ -92,6 +118,7 @@ impl Input {
                 if self.pads.remove(&which).is_some() {
                     self.held.clear();
                     self.stick = [None; 2];
+                    self.triggers = [false; 2];
                     self.out.push(In::PadLost);
                 }
             }
@@ -138,6 +165,23 @@ impl Input {
                 if let Some(k) = key_key(k) {
                     self.up(k);
                 }
+            }
+            Event::MouseMotion { x, y, .. } => self.mouse.push(Mouse::Move(x, y)),
+            Event::MouseButtonDown { mouse_btn, clicks, .. } => {
+                if self.pads.is_empty() {
+                    self.pad = Pad::Keyboard;
+                }
+                match mouse_btn {
+                    MouseButton::Left => self.mouse.push(Mouse::Down(clicks == 2)),
+                    MouseButton::Right | MouseButton::X1 => self.mouse.push(Mouse::Back),
+                    _ => {}
+                }
+            }
+            Event::MouseButtonUp { mouse_btn: MouseButton::Left, .. } => self.mouse.push(Mouse::Up),
+            Event::MouseWheel { x, y, precise_x, precise_y, .. } => {
+                // Touchpads send parts of a step; older systems only whole ones.
+                let fine = |f: f32, n: i32| if f == 0.0 { n as f32 } else { f };
+                self.mouse.push(Mouse::Wheel(fine(precise_x, x), fine(precise_y, y)));
             }
             Event::TextInput { text, .. } => self.out.push(In::Text(text)),
             Event::Window { win_event: sdl2::event::WindowEvent::FocusLost, .. } => {

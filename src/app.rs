@@ -225,6 +225,18 @@ struct Browse {
     heard: Option<Result<String, String>>,
 }
 
+impl Browse {
+    /// The library page that is open, if one is.
+    fn grid(&mut self) -> Option<&mut Grid> {
+        match self.tab {
+            Tab::Movies => Some(&mut self.movies),
+            Tab::Shows => Some(&mut self.shows),
+            Tab::Collections => Some(&mut self.sets),
+            _ => None,
+        }
+    }
+}
+
 // ---- details ----
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Zone {
@@ -242,6 +254,8 @@ enum Act {
     Version,
 }
 struct Details {
+    /// Tells this page's scrolling from others.
+    id: u64,
     item: Item,
     full: Load<Item>,
     similar: Load<Vec<Item>>,
@@ -277,6 +291,7 @@ impl Details {
             item
         };
         let mut d = Self {
+            id: next_id(),
             full: load(api, &id, |a, id| a.item(id)),
             similar: load(api, &id, if set { Api::children } else { Api::similar }),
             next: None,
@@ -353,6 +368,9 @@ impl Details {
             v.push((Act::Version, Icon::Episodes, format!("Version: {}", s.label(&i.name))));
         }
         v
+    }
+    fn n_seasons(&self) -> usize {
+        self.seasons.as_ref().and_then(|s| s.ok()).map_or(0, |s| s.len())
     }
     fn source(&self) -> Option<String> {
         self.item.media_sources.get(self.version).filter(|_| self.version > 0).map(|s| s.id.clone())
@@ -594,6 +612,15 @@ impl App {
                 }
                 continue;
             }
+            // Pointing moves the focus; a click also confirms.
+            let i = match i {
+                In::Over(s) => {
+                    self.point(*s, false);
+                    continue;
+                }
+                In::Click(s) if self.point(*s, true) => &In::Key(Key::A, 0),
+                i => i,
+            };
             let go = match &mut self.screen {
                 Screen::Connect(_) => self.connect_key(i),
                 Screen::SignIn(_) => self.sign_in_key(i),
@@ -948,6 +975,7 @@ impl App {
         let r = egui::Rect::from_center_size(pos2(ui.w / 2.0, ui.h / 2.0), vec2(900.0, h));
         let x = r.left() + 60.0;
         ui.fill(r, 18.0, panel());
+        ui.cover(None);
         ui.text(pos2(x, r.top() + 50.0), 0.0, &format!("Couchfin {} is available", o.version), 44.0, Heavy, ink());
         let have = format!("You have {}. The download is {} MB.", env!("CARGO_PKG_VERSION"), (o.size() >> 20).max(1));
         ui.text(pos2(x, r.top() + 114.0), 0.0, &have, 24.0, Regular, faint());
@@ -955,19 +983,103 @@ impl App {
         let y = r.bottom() - 118.0;
         let Some(p) = progress else {
             let w = ui.button(pos2(x, y), None, "Update now", 1.0);
-            ui.text(pos2(x + w + 40.0, y + 18.0), 0.0, "Press B for not now", 26.0, Regular, dim());
+            let no = format!("Press {} for not now", ui.name(Glyph::B));
+            let nw = ui.text(pos2(x + w + 40.0, y + 18.0), 0.0, &no, 26.0, Regular, dim());
+            ui.spot(rect(x, y, w, 68.0), Spot::Key(Key::A));
+            ui.spot(rect(x + w + 20.0, y, nw + 40.0, 68.0), Spot::Key(Key::B));
             return;
         };
         let t = p.got.load(Ordering::Relaxed) as f32 / o.size().max(1) as f32;
         let say = if p.cancel.load(Ordering::Relaxed) {
             "Stopping…"
         } else if t < 1.0 {
-            "Downloading. Press B to cancel."
+            &format!("Downloading. Press {} to cancel.", ui.name(Glyph::B))
         } else {
             "Installing. Couchfin will restart by itself."
         };
-        ui.text(pos2(x, y), 0.0, say, 26.0, Regular, dim());
+        let w = ui.text(pos2(x, y), 0.0, say, 26.0, Regular, dim());
+        ui.spot(rect(x, y - 16.0, w, 60.0), Spot::Key(Key::B));
         ui.bar(rect(x, y + 50.0, 780.0, 8.0), t.min(1.0));
+    }
+
+    // ---- mouse ----
+    /// Focus what the mouse is over. True if a click should then press it.
+    /// Lists may have changed since they were drawn, so every place is checked.
+    fn point(&mut self, s: Spot, click: bool) -> bool {
+        let (b, d) = match &mut self.screen {
+            Screen::Connect(c) => {
+                return match (s, &mut c.osk) {
+                    (Spot::Osk(r, k), Some(o)) => o.point(r, k),
+                    (Spot::Row(i), None) if i < c.found.ok().map_or(0, |f| f.len()) + 2 => {
+                        c.at = i;
+                        true
+                    }
+                    _ => false,
+                };
+            }
+            Screen::SignIn(p) => {
+                return match (s, &mut p.osk) {
+                    (Spot::Osk(r, k), Some((_, o))) => o.point(r, k),
+                    (Spot::Row(i), None) if i < p.users.ok().map_or(0, |u| u.len()) + 2 => {
+                        p.at = i;
+                        true
+                    }
+                    _ => false,
+                };
+            }
+            Screen::Main { browse, details } => (browse, details.last_mut()),
+        };
+        if let Some(d) = d {
+            match s {
+                Spot::Btn(i) if i < d.acts().len() => (d.zone, d.btn) = (Zone::Buttons, i),
+                Spot::Season(i) => {
+                    // Not on pointing alone, because it loads the episodes.
+                    if let Some(api) = self.api.as_ref().filter(|_| click && i < d.n_seasons()) {
+                        d.zone = Zone::Seasons;
+                        set_season(d, i, api);
+                    }
+                    return false;
+                }
+                Spot::Episode(i) if d.episodes.as_ref().and_then(|e| e.ok()).is_some_and(|e| i < e.len()) => {
+                    (d.zone, d.ep) = (Zone::Episodes, i);
+                }
+                Spot::Similar(i) if d.similar.ok().is_some_and(|l| i < l.len()) => (d.zone, d.sim) = (Zone::Similar, i),
+                _ => return false,
+            }
+            return true;
+        }
+        match s {
+            Spot::Nav(i) => {
+                if click {
+                    (b.tab, b.in_nav, b.picking) = (TABS[i].0, false, None);
+                }
+                return false;
+            }
+            Spot::Sheet(c, r) => return b.grid().and_then(|g| g.sheet.as_mut()).is_some_and(|s| s.point(c, r)),
+            Spot::Row(i) => match &mut b.picking {
+                Some(at) if b.outputs.ok().is_some_and(|l| i < l.len()) => *at = i,
+                None if i < SETTINGS => b.set_at = i,
+                _ => return false,
+            },
+            Spot::Card(r, i) => {
+                let there = b.rows.ok().and_then(|l| l.get(r)).is_some_and(|l| i < l.1.len());
+                if !there || r >= b.cols.len() {
+                    return false;
+                }
+                (b.row, b.cols[r]) = (r, i);
+            }
+            Spot::Cell(i) if b.tab == Tab::Search && i < b.search.items.len() => {
+                (b.search.in_results, b.search.at) = (true, i);
+            }
+            Spot::Cell(i) => match b.grid() {
+                Some(g) if i < g.items.len() => g.at = i,
+                _ => return false,
+            },
+            Spot::Osk(r, c) if b.search.osk.point(r, c) => b.search.in_results = false,
+            _ => return false,
+        }
+        b.in_nav = false;
+        true
     }
 
     // ---- input per screen ----
@@ -1112,8 +1224,13 @@ impl App {
             let c = pos2(ui.w / 2.0, ui.h / 2.0);
             ui.fill(egui::Rect::from_center_size(c, vec2(720.0, 250.0)), 18.0, panel());
             ui.text(c - vec2(0.0, 75.0), 0.5, "Exit Couchfin?", 44.0, Heavy, ink());
-            ui.button(c + vec2(-176.0, 20.0), None, "Exit", 1.0);
-            ui.text(c + vec2(110.0, 37.0), 0.5, "Press B to stay", 26.0, Regular, dim());
+            ui.cover(Some(Key::B));
+            ui.spot(egui::Rect::from_center_size(c, vec2(720.0, 250.0)), Spot::Nothing);
+            let w = ui.button(c + vec2(-176.0, 20.0), None, "Exit", 1.0);
+            ui.spot(egui::Rect::from_min_size(c + vec2(-176.0, 20.0), vec2(w, 68.0)), Spot::Key(Key::A));
+            let stay = format!("Press {} to stay", ui.name(Glyph::B));
+            ui.text(c + vec2(130.0, 37.0), 0.5, &stay, 26.0, Regular, dim());
+            ui.spot(egui::Rect::from_center_size(c + vec2(130.0, 54.0), vec2(280.0, 68.0)), Spot::Key(Key::B));
         }
         if self.player.is_none() {
             self.draw_update(ui);
@@ -1332,7 +1449,7 @@ fn details_key(d: &mut Details, i: &In, api: &Api, saving: &mut Vec<Load<Value>>
     let In::Key(k, _) = i else { return None };
     let zones = d.zones();
     let z = zones.iter().position(|z| *z == d.zone).unwrap_or(0);
-    let n_seasons = d.seasons.as_ref().and_then(|s| s.ok()).map_or(0, |s| s.len());
+    let n_seasons = d.n_seasons();
     match k {
         Key::B => return Some(Go::Close),
         Key::Up => d.zone = zones[z.saturating_sub(1)],
@@ -1410,6 +1527,7 @@ fn wordmark(ui: &Ui, at: egui::Pos2, size: f32) {
 fn list_row(ui: &mut Ui, k: &str, i: usize, at: usize, x: f32, y: f32, w: f32, main: &str, sub: &str) {
     let t = ui.ease((k, i), (i == at) as u8 as f32, 22.0);
     let r = rect(x, y, w, 82.0);
+    ui.spot(r.expand(4.0), Spot::Row(i));
     ui.fill(r.expand(t * 3.0), 12.0, tint(24).lerp_to_gamma(ink(), t));
     ui.text_max(pos2(x + 30.0, y + 23.0), 0.0, main, 29.0, Semi, ink().lerp_to_gamma(paper(), t), w * 0.6);
     ui.text_max(pos2(r.right() - 30.0, y + 27.0), 1.0, sub, 22.0, Regular, dim().lerp_to_gamma(panel(), t), w * 0.36);
@@ -1497,7 +1615,9 @@ fn draw_sign_in(ui: &mut Ui, s: &SignIn, base: &str) {
     rows.push("Type user name and password".into());
     rows.push("Use another server".into());
     // Long user lists scroll with the selection.
-    let first = s.at.saturating_sub(4);
+    let area = rect(0.0, 370.0, mid, 600.0);
+    let max = rows.len() as f32 * 98.0 - 588.0;
+    let first = (ui.scroll("usr", s.at.saturating_sub(4) as f32 * 98.0, max, 18.0, area, 98.0) / 98.0).round() as usize;
     for (i, r) in rows.iter().enumerate().skip(first).take(6) {
         list_row(ui, "usr", i, s.at, MARGIN, 380.0 + (i - first) as f32 * 98.0, mid - MARGIN - 90.0, r, "");
     }
@@ -1587,13 +1707,15 @@ fn draw_nav(ui: &mut Ui, b: &Browse, cfg: &Config) {
         widths.push(ui.layout(s, 26.0, Semi, ink(), 300.0, 1).size().x + 48.0 + extra);
     }
     let mut x = ui.w / 2.0 - (widths.iter().sum::<f32>() + (TABS.len() - 1) as f32 * 10.0) / 2.0;
-    for ((t, s), w) in TABS.into_iter().zip(widths) {
+    for (n, ((t, s), w)) in TABS.into_iter().zip(widths).enumerate() {
         let sel = ui.ease(("nav", s), (t == b.tab) as u8 as f32, 18.0);
         let foc = ui.ease(("navf", s), (t == b.tab && b.in_nav) as u8 as f32, 18.0);
         let r = rect(x, 38.0, w, 54.0);
-        let base = tint((sel * 46.0) as u8);
+        let over = ui.over == Some(Spot::Nav(n));
+        ui.spot(r.expand2(vec2(5.0, 14.0)), Spot::Nav(n));
+        let base = tint(((sel * 46.0) as u8).max(if over { 30 } else { 0 }));
         ui.fill(r, 27.0, base.lerp_to_gamma(ink(), foc));
-        let fg = dim().lerp_to_gamma(ink(), sel).lerp_to_gamma(paper(), foc);
+        let fg = dim().lerp_to_gamma(ink(), if over { 1.0 } else { sel }).lerp_to_gamma(paper(), foc);
         let mut tx = x + 24.0;
         if t == Tab::Search {
             ui.icon(Icon::Search, pos2(tx + 10.0, 65.0), 26.0, fg);
@@ -1638,7 +1760,9 @@ fn draw_settings(ui: &mut Ui, b: &mut Browse, api: &Api, cfg: &Config, upd: &str
         ui.text(pos2(x, 200.0), 0.0, "Choosing one plays a short test sound", 25.0, Regular, dim());
         match b.outputs.ok() {
             Some(l) if at != usize::MAX => {
-                let first = at.saturating_sub(5);
+                let area = rect(x, 260.0, w, 680.0);
+                let max = l.len() as f32 * 94.0 - 658.0;
+                let first = (ui.scroll("out", at.saturating_sub(5) as f32 * 94.0, max, 18.0, area, 94.0) / 94.0).round() as usize;
                 for (i, (n, d)) in l.iter().enumerate().skip(first).take(7) {
                     let now = if *n == cfg.audio_device { "In use" } else { "" };
                     let sub = if n == "auto" { "Follows the system" } else { now };
@@ -1686,7 +1810,7 @@ fn draw_settings(ui: &mut Ui, b: &mut Browse, api: &Api, cfg: &Config, upd: &str
     let view = egui::Rect::from_min_max(pos2(x - 14.0, top - 8.0), pos2(x + w + 14.0, ui.h - 96.0));
     let max = rows.len() as f32 * pitch + 26.0 - view.height();
     let max = max.max(0.0);
-    let scroll = ui.ease("set-scroll", ((b.set_at as f32 - 4.0) * pitch).clamp(0.0, max), 14.0);
+    let scroll = ui.scroll("set-scroll", ((b.set_at as f32 - 4.0) * pitch).clamp(0.0, max), max, 14.0, view, pitch);
     ui.clip(view, |ui| {
         for (i, (a, s)) in rows.into_iter().enumerate() {
             // A gap sets the account rows apart from the preferences.
@@ -1725,7 +1849,8 @@ fn draw_home(ui: &mut Ui, b: &mut Browse, api: &Api) {
     ui.backdrop(api.backdrop(focus, ui.px(1400.0)), 1.0);
     hero(ui, api, focus, 170.0);
 
-    let scroll = ui.ease("home-row", row as f32, 13.0);
+    let all = rect(0.0, 0.0, ui.w, ui.h);
+    let scroll = ui.scroll("home-row", row as f32, rows.len() as f32 - 1.0, 13.0, all, 1.0);
     let (top, pitch) = (622.0, CARD.1 + 104.0);
     // Rows above the focused one slip away under the title block.
     for (r, (title, items)) in rows.iter().enumerate() {
@@ -1738,21 +1863,24 @@ fn draw_home(ui: &mut Ui, b: &mut Browse, api: &Api) {
         let col = b.cols[r].min(items.len() - 1);
         ui.with_alpha(a, |ui| {
             ui.text(pos2(MARGIN, y), 0.0, title, 30.0, Heavy, if r == row { ink() } else { dim() });
-            draw_cards(ui, api, items, ("home", title.as_str()), col, active, y + 54.0);
+            draw_cards(ui, api, items, ("home", title.as_str()), col, active, y + 54.0, |i| Spot::Card(r, i));
         });
     }
 }
 
 /// A row of 16:9 cards that scrolls so the focused one stays at the left edge.
-fn draw_cards(ui: &mut Ui, api: &Api, items: &[Item], k: (&str, &str), at: usize, active: bool, y: f32) {
+#[allow(clippy::too_many_arguments)]
+fn draw_cards(ui: &mut Ui, api: &Api, items: &[Item], k: (&str, &str), at: usize, active: bool, y: f32, spot: impl Fn(usize) -> Spot) {
     let step = CARD.0 + GAP;
     let max = (items.len() as f32 * step - GAP - (ui.w - MARGIN * 2.0)).max(0.0);
-    let scroll = ui.ease(("cards", k), (at as f32 * step).min(max), 13.0);
+    let area = rect(0.0, y, ui.w, CARD.1);
+    let scroll = ui.scroll_x(("cards", k), (at as f32 * step).min(max), max, 13.0, area, step);
     for (i, it) in items.iter().enumerate() {
         let r = rect(MARGIN + i as f32 * step - scroll, y, CARD.0, CARD.1);
         if r.right() < -20.0 || r.left() > ui.w + 20.0 {
             continue;
         }
+        ui.spot(r.expand(GAP / 2.0), spot(i));
         let t = ui.ease(("card", k, i), (active && i == at) as u8 as f32, 18.0);
         let r = r.expand(t * 4.0);
         let art = api.wide(it, ui.px(CARD.0));
@@ -1778,6 +1906,7 @@ fn draw_cards(ui: &mut Ui, api: &Api, items: &[Item], k: (&str, &str), at: usize
         }
         ui.ring(r, 10.0, t);
     }
+    ui.arrows(("cards", k), area);
 }
 
 fn poster_card(ui: &mut Ui, api: &Api, it: &Item, r: egui::Rect, t: f32) {
@@ -1807,8 +1936,8 @@ fn draw_posters(ui: &mut Ui, api: &Api, k: &str, items: &[Item], at: usize, acti
     let last = items.len().saturating_sub(1) / cols;
     let fit = (ui.h - top - 60.0) / pitch;
     let max = ((last + 1) as f32 - fit).max(0.0) * pitch;
-    let scroll = ui.ease(("grid", k), ((at / cols) as f32 * pitch).min(max), 13.0);
     let view = egui::Rect::from_min_max(pos2(x - 14.0, top - 14.0), pos2(x + w + 14.0, ui.h));
+    let scroll = ui.scroll(("grid", k), ((at / cols) as f32 * pitch).min(max), max, 13.0, view, pitch / 2.0);
     ui.clip(view, |ui| {
         for (i, it) in items.iter().enumerate() {
             let y = top + (i / cols) as f32 * pitch - scroll;
@@ -1816,6 +1945,7 @@ fn draw_posters(ui: &mut Ui, api: &Api, k: &str, items: &[Item], at: usize, acti
                 continue;
             }
             let r = rect(x + (i % cols) as f32 * (cw + gap), y, cw, ch);
+            ui.spot(rect(r.left() - gap / 2.0, r.top() - 10.0, cw + gap, pitch), Spot::Cell(i));
             let t = ui.ease(("poster", k, i), (active && i == at) as u8 as f32, 18.0);
             poster_card(ui, api, it, r, t);
             let c = dim().lerp_to_gamma(ink(), t);
@@ -1835,7 +1965,9 @@ fn draw_grid(ui: &mut Ui, g: &mut Grid, api: &Api, active: bool) {
     if let Some(t) = g.total {
         ui.text(pos2(MARGIN + w + 20.0, 152.0), 0.0, &t.to_string(), 26.0, Regular, faint());
     }
-    ui.text(pos2(ui.w - MARGIN, 148.0), 1.0, &g.summary(), 25.0, Regular, dim());
+    let c = if ui.over == Some(Spot::Key(Key::X)) { ink() } else { dim() };
+    let sw = ui.text(pos2(ui.w - MARGIN, 148.0), 1.0, &g.summary(), 25.0, Regular, c);
+    ui.spot(rect(ui.w - MARGIN - sw - 20.0, 134.0, sw + 40.0, 60.0), Spot::Key(Key::X));
     draw_grid_body(ui, g, api, active && g.sheet.is_none());
     let s = ui.ease_from(("grid-sheet", g.kind), 0.0, g.sheet.is_some() as u8 as f32, 14.0);
     if let Some(sheet) = &g.sheet {
@@ -1914,7 +2046,9 @@ fn draw_details(ui: &mut Ui, d: &mut Details, api: &Api) {
         Zone::Similar if i.is_set() => 0.0,
         Zone::Similar => y_sim - 560.0,
     };
-    let off = ui.ease(("page", i.id.as_str()), want, 11.0);
+    let end = if zones.contains(&Zone::Similar) { y_sim + 370.0 } else if series { y_eps + 420.0 } else { 0.0 };
+    let all = rect(0.0, 0.0, ui.w, ui.h);
+    let off = ui.scroll(("page", d.id), want, end - ui.h, 11.0, all, 180.0);
     ui.backdrop(api.backdrop(&i, ui.px(1400.0)), 1.0 - (off / 700.0).clamp(0.0, 0.75));
     hero(ui, api, &i, 180.0 - off);
     let y = |v: f32| v - off;
@@ -1930,7 +2064,9 @@ fn draw_details(ui: &mut Ui, d: &mut Details, api: &Api) {
     for (n, (_, icon, label)) in acts.iter().enumerate() {
         let on = zone == Zone::Buttons && n == d.btn.min(acts.len() - 1);
         let t = ui.ease(("act", n), on as u8 as f32, 20.0);
-        x += ui.button(pos2(x, y(y_buttons)), Some(*icon), label, t) + 18.0;
+        let w = ui.button(pos2(x, y(y_buttons)), Some(*icon), label, t);
+        ui.spot(rect(x, y(y_buttons), w, 68.0).expand(6.0), Spot::Btn(n));
+        x += w + 18.0;
     }
     if !series && i.progress() > 0.0 {
         ui.bar(rect(MARGIN, y(y_buttons + 92.0), 420.0, 6.0), i.progress());
@@ -1941,17 +2077,23 @@ fn draw_details(ui: &mut Ui, d: &mut Details, api: &Api) {
         let list = d.seasons.as_ref().and_then(|s| s.ok()).cloned().unwrap_or_default();
         let widths: Vec<f32> = list.iter().map(|s| ui.layout(&s.name, 27.0, Semi, ink(), 400.0, 1).size().x + 44.0).collect();
         let before: f32 = widths[..d.season].iter().map(|w| w + 10.0).sum();
-        let shift = ui.ease("season-scroll", (before + widths[d.season] - (ui.w - MARGIN * 2.0)).max(0.0), 13.0);
+        let all: f32 = widths.iter().map(|w| w + 10.0).sum::<f32>() - (ui.w - MARGIN * 2.0);
+        let want = (before + widths[d.season] - (ui.w - MARGIN * 2.0)).max(0.0);
+        let area = rect(0.0, y(y_seasons), ui.w, 56.0);
+        let shift = ui.scroll_x(("seasons", d.id), want, all, 13.0, area, 200.0);
         let mut x = MARGIN - shift;
         for (n, s) in list.iter().enumerate() {
             let sel = n == d.season;
             let f = ui.ease(("seas", n), (sel && zone == Zone::Seasons) as u8 as f32, 20.0);
             let r = rect(x, y(y_seasons), widths[n], 56.0);
-            ui.fill(r, 28.0, tint(if sel { 46 } else { 0 }).lerp_to_gamma(ink(), f));
+            ui.spot(r.expand(5.0), Spot::Season(n));
+            let over = ui.over == Some(Spot::Season(n));
+            ui.fill(r, 28.0, tint(if sel { 46 } else if over { 24 } else { 0 }).lerp_to_gamma(ink(), f));
             let fg = if sel { ink() } else { dim() }.lerp_to_gamma(paper(), f);
             ui.text(pos2(x + 22.0, y(y_seasons) + 12.0), 0.0, &s.name, 27.0, Semi, fg);
             x += widths[n] + 10.0;
         }
+        ui.arrows(("seasons", d.id), area);
     }
     if series {
         match d.episodes.as_ref().map(|e| (e.ok(), e.err())) {
@@ -1965,8 +2107,9 @@ fn draw_details(ui: &mut Ui, d: &mut Details, api: &Api) {
     }
     if let Some(sim) = d.similar.ok().filter(|s| !s.is_empty()) {
         ui.text(pos2(MARGIN, y(y_sim)), 0.0, if i.is_set() { "In This Collection" } else { "More Like This" }, 30.0, Heavy, if zone == Zone::Similar { ink() } else { dim() });
-        draw_cards(ui, api, sim, ("sim", i.id.as_str()), d.sim, zone == Zone::Similar, y(y_sim) + 54.0);
+        draw_cards(ui, api, sim, ("sim", i.id.as_str()), d.sim, zone == Zone::Similar, y(y_sim) + 54.0, Spot::Similar);
     }
+    ui.back_button(64.0, Spot::Key(Key::B));
     if zone == Zone::Episodes {
         ui.grad_v(rect(0.0, ui.h - 90.0, ui.w, 90.0), Color32::TRANSPARENT, paper());
         let mut h = vec![(Glyph::A, "Play"), (Glyph::X, "Watched on/off")];
