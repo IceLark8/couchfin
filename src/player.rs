@@ -1,5 +1,5 @@
 //! Playback screen: video underneath, couch-style controls on top.
-use crate::api::{Api, Item, PlayPlan, Report, TICKS, Trickplay};
+use crate::api::{Api, Item, PlayPlan, Report, Segment, TICKS, Trickplay};
 use crate::config::Config;
 use crate::input::{In, Key};
 use crate::load::Load;
@@ -29,10 +29,11 @@ struct Track {
     lang: String,
 }
 struct Tracks {
-    lists: [Vec<Track>; 2],
-    chosen: [usize; 2],
+    /// Audio, subtitles, sound outputs.
+    lists: [Vec<Track>; 3],
+    chosen: [usize; 3],
     col: usize,
-    row: [usize; 3],
+    row: [usize; 4],
 }
 struct Episodes {
     list: Load<Vec<Item>>,
@@ -76,6 +77,9 @@ pub struct Player {
     credits_dismissed: bool,
     countdown: Option<f64>,
     sub_pos: &'static str,
+    /// Something about the sound the viewer should know, and until when.
+    notice: Option<(String, f64)>,
+    sound_check: f64,
     clock: f64,
     /// Second shown on screen, so that a visible clock forces redraws.
     shown_second: i64,
@@ -92,6 +96,8 @@ impl Player {
             "no" => mpv.set("sid", "no"),
             l => mpv.set("slang", l),
         }
+        mpv.set("audio-device", &cfg.audio_device);
+        mpv.set("audio-channels", cfg.channels());
         mpv.set("sub-scale", &cfg.sub_scale.to_string());
         // `append` takes one header literally, so commas inside it are safe.
         mpv.command(&["change-list", "http-header-fields", "append", &format!("Authorization: {}", api.auth())])?;
@@ -124,6 +130,8 @@ impl Player {
             credits_dismissed: false,
             countdown: None,
             sub_pos: "100",
+            notice: None,
+            sound_check: f64::MAX,
             clock: 0.0,
             shown_second: -1,
         })
@@ -255,6 +263,18 @@ impl Player {
                     self.started = true;
                     self.idle = 0.0;
                     self.sub_pref_until = self.clock + 10.0;
+                    self.sound_check = self.clock + 3.0;
+                    let chapters: Vec<(f64, String)> = self
+                        .mpv
+                        .json("chapter-list")
+                        .iter()
+                        .map(|c| (c["time"].as_f64().unwrap_or(0.0), c["title"].as_str().unwrap_or("").to_string()))
+                        .collect();
+                    let dur = self.mpv.get_f64("duration").unwrap_or(self.dur);
+                    // The server knows best; named chapters fill in when it says nothing.
+                    if let Some(p) = self.plan.ok_mut().filter(|p| p.segments.is_empty()) {
+                        p.segments = from_chapters(&chapters, dur);
+                    }
                     if let Some(p) = self.plan.ok() {
                         for s in p.source.media_streams.iter().filter(|s| s.kind == "Subtitle" && s.is_external) {
                             self.mpv.command_async(&[
@@ -268,7 +288,7 @@ impl Player {
                     }
                     self.report(Report::Start);
                 }
-                Ev::Eof => {
+                Ev::Eof | Ev::EofSilent => {
                     self.pos = self.dur;
                     match self.plan.ok().and_then(|p| p.next.as_ref()).map(|n| n.id.clone()) {
                         Some(id) => self.switch(id),
@@ -295,6 +315,14 @@ impl Player {
             if self.clock < self.sub_pref_until {
                 self.apply_sub_pref(cfg);
             }
+        }
+        if self.clock > self.sound_check && self.pos > 0.0 {
+            self.sound_check = f64::MAX;
+            self.notice = self.sound_problem().map(|s| (s, self.clock + 9.0));
+        }
+        if self.notice.as_ref().is_some_and(|n| n.1 < self.clock) {
+            self.notice = None;
+            crate::load::mark_dirty();
         }
         if self.started && self.clock - self.last_report > 10.0 {
             self.report(Report::Progress);
@@ -347,7 +375,7 @@ impl Player {
         let s = (self.pos * 2.0) as i64;
         let on = self.shown_second != s && visible;
         self.shown_second = s;
-        on || self.countdown.is_some() || !self.loaded || self.buffering
+        on || self.countdown.is_some() || self.notice.is_some() || !self.loaded || self.buffering
     }
 
     fn key(&mut self, i: &In, cfg: &mut Config) -> Option<Out> {
@@ -521,6 +549,30 @@ impl Player {
     }
 
     // ---- audio and subtitles ----
+    /// Why there is nothing to hear, if so. Also leaves the facts in sound.txt.
+    fn sound_problem(&self) -> Option<String> {
+        let mut facts = String::new();
+        for k in [
+            "current-ao", "audio-device", "audio-codec-name", "audio-params/format", "audio-params/hr-channels",
+            "audio-out-params/format", "audio-out-params/hr-channels", "audio-out-params/samplerate", "aid", "mute",
+            "volume", "ao-mute", "ao-volume",
+        ] {
+            facts += &format!("{k}: {}\n", self.mpv.get(k).unwrap_or_else(|| "none".into()));
+        }
+        for (n, d) in self.mpv.audio_devices() {
+            facts += &format!("output: {d} [{n}]\n");
+        }
+        let _ = std::fs::write(crate::config::dir().join("sound.txt"), facts);
+        if self.read_tracks("audio").0.is_empty() {
+            Some("This file has no sound track".into())
+        } else if self.mpv.get("current-ao").is_none() {
+            Some("No sound: the output could not be opened. Press Y to choose another.".into())
+        } else if self.mpv.muted() {
+            Some("Couchfin is muted in the system's volume mixer. Settings > Play test sound turns it on.".into())
+        } else {
+            None
+        }
+    }
     fn read_tracks(&self, kind: &str) -> (Vec<Track>, usize) {
         let (mut v, mut sel) = (vec![], 0);
         if kind == "sub" {
@@ -567,22 +619,43 @@ impl Player {
     fn open_tracks(&mut self, cfg: &Config) {
         let ((a, ai), (s, si)) = (self.read_tracks("audio"), self.read_tracks("sub"));
         let size = SIZES.iter().position(|s| (s.1 - cfg.sub_scale).abs() < 0.05).unwrap_or(1);
-        self.tracks = Some(Tracks { lists: [a, s], chosen: [ai, si], col: 0, row: [ai, si, size] });
+        let o: Vec<Track> = self
+            .mpv
+            .audio_devices()
+            .into_iter()
+            .map(|(id, label)| Track { id, label, lang: String::new() })
+            .collect();
+        let oi = o.iter().position(|t| t.id == cfg.audio_device).unwrap_or(0);
+        self.notice = None;
+        self.tracks = Some(Tracks { lists: [a, s, o], chosen: [ai, si, oi], col: 0, row: [ai, si, oi, size] });
         self.show();
     }
     fn tracks_key(&mut self, k: Key, cfg: &mut Config) {
         let Some(t) = &mut self.tracks else { return };
-        let len = [t.lists[0].len(), t.lists[1].len(), SIZES.len()];
+        let len = [t.lists[0].len(), t.lists[1].len(), t.lists[2].len(), SIZES.len()];
         match k {
             Key::B | Key::Y => self.tracks = None,
             Key::Left => t.col = t.col.saturating_sub(1),
-            Key::Right => t.col = (t.col + 1).min(2),
+            Key::Right => t.col = (t.col + 1).min(3),
             Key::Up => t.row[t.col] = t.row[t.col].saturating_sub(1),
             Key::Down => t.row[t.col] = (t.row[t.col] + 1).min(len[t.col].saturating_sub(1)),
-            Key::A if t.col == 2 => {
-                cfg.sub_scale = SIZES[t.row[2]].1;
+            Key::A if t.col == 3 => {
+                cfg.sub_scale = SIZES[t.row[3]].1;
                 self.mpv.set("sub-scale", &cfg.sub_scale.to_string());
                 cfg.save();
+            }
+            Key::A if t.col == 2 => {
+                t.chosen[2] = t.row[2];
+                cfg.audio_device = t.lists[2][t.row[2]].id.clone();
+                cfg.save();
+                let dead = self.mpv.get("current-ao").is_none();
+                self.mpv.set("audio-device", &cfg.audio_device);
+                if dead {
+                    // mpv drops the track when an output fails; pick it up again.
+                    self.mpv.set("aid", "no");
+                    self.mpv.set("aid", "auto");
+                }
+                self.sound_check = self.clock + 2.0;
             }
             Key::A if len[t.col] > 0 => {
                 let c = t.col;
@@ -686,6 +759,12 @@ impl Player {
         }
         if self.buffering && !scrubbing {
             ui.spinner(pos2(w / 2.0, h / 2.0), 38.0);
+        }
+        if let Some((n, _)) = &self.notice {
+            let g = ui.layout(n, 26.0, Semi, WHITE, 1300.0, 2);
+            let r = Rect::from_center_size(pos2(w / 2.0, 200.0), g.size() + vec2(56.0, 32.0));
+            ui.fill(r, 12.0, Color32::from_rgba_unmultiplied(24, 24, 30, 240));
+            ui.p.galley(r.min + vec2(28.0, 16.0), g, WHITE);
         }
         ui.with_alpha(s, |ui| {
             if self.tracks.is_some() {
@@ -852,31 +931,31 @@ impl Player {
     fn draw_tracks(&self, ui: &mut Ui) {
         let Some(t) = &self.tracks else { return };
         let top = ui.h - 600.0;
-        let cols = ["Audio", "Subtitles", "Subtitle size"];
-        let widths = [600.0, 600.0, 380.0];
+        let cols = ["Audio", "Subtitles", "Sound output", "Subtitle size"];
+        let widths = [430.0, 430.0, 480.0, 280.0];
         let mut x = MARGIN;
-        for c in 0..3 {
+        for c in 0..4 {
             ui.text(pos2(x + 24.0, top), 0.0, cols[c], 34.0, Heavy, if t.col == c { WHITE } else { DIM });
             let labels: Vec<&str> = match c {
-                2 => SIZES.iter().map(|s| s.0).collect(),
+                3 => SIZES.iter().map(|s| s.0).collect(),
                 _ => t.lists[c].iter().map(|t| t.label.as_str()).collect(),
             };
             let view = rect(x - 12.0, top + 60.0, widths[c] + 24.0, 440.0);
             let scroll = ui.ease(("trk", c), (t.row[c] as f32 - 4.0).max(0.0) * 66.0, 18.0);
-            let current = if c == 2 { None } else { Some(t.chosen[c]) };
+            let current = if c == 3 { None } else { Some(t.chosen[c]) };
             ui.clip(view, |ui| {
                 for (i, l) in labels.iter().enumerate() {
                     let r = rect(x, top + 68.0 + i as f32 * 66.0 - scroll, widths[c], 60.0);
                     let on = ui.ease(("tr", c, i), (t.col == c && t.row[c] == i) as u8 as f32, 24.0);
                     ui.fill(r, 10.0, Color32::from_white_alpha((on * 255.0) as u8));
                     let fg = WHITE.lerp_to_gamma(BG, on);
-                    if current == Some(i) || (c == 2 && (self.sub_scale() - SIZES[i].1).abs() < 0.05) {
+                    if current == Some(i) || (c == 3 && (self.sub_scale() - SIZES[i].1).abs() < 0.05) {
                         ui.icon(Icon::Check, pos2(r.left() + 32.0, r.center().y), 24.0, fg);
                     }
                     ui.text_max(pos2(r.left() + 62.0, r.top() + 14.0), 0.0, l, 26.0, Semi, fg, widths[c] - 80.0);
                 }
             });
-            x += widths[c] + 40.0;
+            x += widths[c] + 36.0;
         }
         ui.hints(&[(Glyph::A, "Choose"), (Glyph::B, "Close")]);
     }
@@ -939,12 +1018,38 @@ pub fn episode_row(ui: &mut Ui, api: &Api, list: &[Item], at: usize, active: boo
             Some(n) => format!("{n}. {}", e.name),
             None => e.name.clone(),
         };
-        let c = DIM.lerp_to_gamma(WHITE, t);
+        let c = dim().lerp_to_gamma(ink(), t);
         let len = minutes(e.duration());
-        let lw = ui.text(pos2(r.right(), r.bottom() + 20.0), 1.0, &len, 22.0, Regular, FAINT);
+        let lw = ui.text(pos2(r.right(), r.bottom() + 20.0), 1.0, &len, 22.0, Regular, faint());
         ui.text_max(pos2(r.left(), r.bottom() + 18.0), 0.0, &name, 26.0, Semi, c, cw - lw - 16.0);
-        ui.para(pos2(r.left(), r.bottom() + 54.0), e.overview.as_deref().unwrap_or(""), 21.0, Regular, FAINT, cw, 3);
+        ui.para(pos2(r.left(), r.bottom() + 54.0), e.overview.as_deref().unwrap_or(""), 21.0, Regular, faint(), cw, 3);
     }
+}
+
+/// Many releases name their chapters; an "Opening" chapter is an intro to skip.
+fn from_chapters(ch: &[(f64, String)], dur: f64) -> Vec<Segment> {
+    let mut out = vec![];
+    for (i, (start, title)) in ch.iter().enumerate() {
+        let end = ch.get(i + 1).map_or(dur, |c| c.0);
+        let t = title.to_lowercase();
+        let words: Vec<&str> = t.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+        let has = |list: &[&str]| words.iter().any(|w| list.contains(w));
+        let kind = if has(&["recap", "previously"]) {
+            "Recap"
+        } else if has(&["intro", "opening", "op", "заставка", "опенінг", "інтро"]) {
+            "Intro"
+        } else if has(&["outro", "ending", "ed", "credits", "титри", "ендінг"]) && *start > dur * 0.5 {
+            "Outro"
+        } else {
+            continue;
+        };
+        // A long "Intro" chapter is part of the story, not a title sequence.
+        if kind != "Outro" && !(5.0..=200.0).contains(&(end - start)) {
+            continue;
+        }
+        out.push(Segment { kind: kind.into(), start_ticks: (start * TICKS) as i64, end_ticks: (end * TICKS) as i64 });
+    }
+    out
 }
 
 pub fn clock(s: f64) -> String {
@@ -991,6 +1096,14 @@ fn language(code: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn chapters_give_skips() {
+        let c = |t: f64, s: &str| (t, s.to_string());
+        let v = from_chapters(&[c(0.0, "Prologue"), c(60.0, "Opening"), c(150.0, "Part A"), c(1300.0, "Ending")], 1400.0);
+        let k: Vec<_> = v.iter().map(|s| (s.kind.as_str(), s.end_ticks / TICKS as i64)).collect();
+        assert_eq!(k, [("Intro", 150), ("Outro", 1400)]);
+        assert!(from_chapters(&[c(0.0, "Intro"), c(900.0, "Hopeful")], 1400.0).is_empty());
+    }
     #[test]
     fn times() {
         assert_eq!(clock(3725.0), "1:02:05");

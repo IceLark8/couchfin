@@ -7,6 +7,7 @@ use egui::text::{LayoutJob, TextFormat};
 use egui::*;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 
 pub const BG: Color32 = Color32::from_rgb(11, 11, 15);
@@ -16,6 +17,40 @@ pub const WHITE: Color32 = Color32::WHITE;
 pub const DIM: Color32 = Color32::from_rgb(178, 178, 188);
 pub const FAINT: Color32 = Color32::from_rgb(122, 122, 134);
 pub const MARGIN: f32 = 96.0;
+
+static LIGHT: AtomicBool = AtomicBool::new(false);
+/// The player always uses dark, because it draws over video.
+pub fn set_light(on: bool) {
+    LIGHT.store(on, Ordering::Relaxed);
+}
+pub fn is_light() -> bool {
+    LIGHT.load(Ordering::Relaxed)
+}
+fn pick(dark: Color32, light: Color32) -> Color32 {
+    if is_light() { light } else { dark }
+}
+/// Page background. The constants above are for things drawn over pictures.
+pub fn paper() -> Color32 {
+    pick(BG, Color32::from_rgb(244, 244, 247))
+}
+/// Main text, and the fill of whatever has focus.
+pub fn ink() -> Color32 {
+    pick(WHITE, Color32::from_rgb(20, 20, 26))
+}
+pub fn dim() -> Color32 {
+    pick(DIM, Color32::from_rgb(76, 76, 88))
+}
+pub fn faint() -> Color32 {
+    pick(FAINT, Color32::from_rgb(108, 108, 120))
+}
+pub fn panel() -> Color32 {
+    pick(PANEL, Color32::from_rgb(226, 226, 232))
+}
+/// A light wash over the page, for buttons and fields.
+pub fn tint(a: u8) -> Color32 {
+    if is_light() { Color32::from_black_alpha((a as f32 * 0.7) as u8) } else { Color32::from_white_alpha(a) }
+}
+
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Weight {
@@ -310,11 +345,11 @@ impl Ui {
     /// The white focus ring around a card, `t` in 0..=1.
     pub fn ring(&self, r: Rect, radius: f32, t: f32) {
         if t > 0.01 {
-            self.p.rect_stroke(r.expand(7.0), radius + 7.0, Stroke::new(4.0, alpha(WHITE, t)), StrokeKind::Inside);
+            self.p.rect_stroke(r.expand(7.0), radius + 7.0, Stroke::new(4.0, alpha(ink(), t)), StrokeKind::Inside);
         }
     }
     pub fn bar(&self, r: Rect, t: f32) {
-        self.fill(r, r.height() / 2.0, Color32::from_white_alpha(80));
+        self.fill(r, r.height() / 2.0, tint(80));
         if t > 0.0 {
             let w = (r.width() * t).max(r.height());
             self.fill(Rect::from_min_size(r.min, vec2(w, r.height())), r.height() / 2.0, ACCENT);
@@ -337,7 +372,7 @@ impl Ui {
         };
         let fade = got.map_or(0.0, |g| ((self.now - g.2) / 0.22).clamp(0.0, 1.0) as f32);
         if fade < 1.0 {
-            self.fill(r, radius, alpha(PANEL, a));
+            self.fill(r, radius, alpha(panel(), a));
         }
         let Some((id, size, _)) = got else { return false };
         self.moving |= fade < 1.0;
@@ -352,7 +387,7 @@ impl Ui {
     /// One tile out of a sprite sheet; `tile` is in the sheet's own pixels.
     /// Sheets may be cut short, so positions are taken from the real picture size.
     pub fn sprite(&mut self, r: Rect, url: &str, tile: Rect, radius: f32, a: f32) {
-        self.fill(r, radius, alpha(PANEL, a));
+        self.fill(r, radius, alpha(panel(), a));
         let Some(api) = &self.api else { return };
         if let Some((id, s, _)) = self.images.get(api, url, self.now, self.frame) {
             let uv = Rect::from_min_max((tile.min.to_vec2() / s).to_pos2(), (tile.max.to_vec2() / s).to_pos2());
@@ -375,7 +410,7 @@ impl Ui {
 
     /// Full-screen art that cross-fades once the next picture has loaded.
     pub fn backdrop(&mut self, url: Option<String>, strength: f32) {
-        self.fill(rect(0.0, 0.0, self.w, self.h), 0.0, BG);
+        self.fill(rect(0.0, 0.0, self.w, self.h), 0.0, paper());
         if url != self.back.want {
             self.back.want = url;
             self.back.since = self.now;
@@ -415,9 +450,9 @@ impl Ui {
             }
         }
         let clear = Color32::TRANSPARENT;
-        self.grad_h(rect(art.left() - 1.0, 0.0, art.width() * 0.62, art.height()), BG, clear);
-        self.grad_v(rect(art.left() - 1.0, art.height() * 0.35, art.width() + 2.0, art.height() * 0.65 + 1.0), clear, BG);
-        self.grad_v(rect(0.0, 0.0, self.w, 170.0), alpha(BG, 0.75), clear);
+        self.grad_h(rect(art.left() - 1.0, 0.0, art.width() * 0.62, art.height()), paper(), clear);
+        self.grad_v(rect(art.left() - 1.0, art.height() * 0.35, art.width() + 2.0, art.height() * 0.65 + 1.0), clear, paper());
+        self.grad_v(rect(0.0, 0.0, self.w, 170.0), alpha(paper(), 0.75), clear);
     }
 
     // ---- icons ----
@@ -505,12 +540,12 @@ impl Ui {
 
     /// Pill button; `t` is how focused it is. Returns its width.
     pub fn button(&self, at: Pos2, icon: Option<Icon>, label: &str, t: f32) -> f32 {
-        let fg = WHITE.lerp_to_gamma(Color32::from_rgb(15, 15, 20), t);
+        let fg = ink().lerp_to_gamma(paper(), t);
         let g = self.layout(label, 28.0, Semi, fg, 700.0, 1);
         let pad = 34.0;
         let iw = if icon.is_some() { 44.0 } else { 0.0 };
         let r = Rect::from_min_size(at, vec2(g.size().x + iw + pad * 2.0, 68.0));
-        self.fill(r.expand(t * 3.0), 12.0, Color32::from_white_alpha(38).lerp_to_gamma(WHITE, t));
+        self.fill(r.expand(t * 3.0), 12.0, tint(38).lerp_to_gamma(ink(), t));
         if let Some(i) = icon {
             self.icon(i, pos2(at.x + pad + 13.0, r.center().y), 27.0, fg);
         }
@@ -520,10 +555,10 @@ impl Ui {
 
     fn glyph(&self, g: Glyph, c: Pos2) -> f32 {
         let word = |s: &str| {
-            let gal = self.layout(s, 18.0, Semi, BG, 200.0, 1);
+            let gal = self.layout(s, 18.0, Semi, paper(), 200.0, 1);
             let r = Rect::from_center_size(c + vec2(gal.size().x / 2.0 - 6.0, 0.0), gal.size() + vec2(18.0, 8.0));
-            self.fill(r, 7.0, DIM);
-            self.p.galley(r.center() - gal.size() / 2.0, gal, BG);
+            self.fill(r, 7.0, dim());
+            self.p.galley(r.center() - gal.size() / 2.0, gal, paper());
             r.right() - c.x
         };
         match (self.pad, g) {
@@ -540,9 +575,9 @@ impl Ui {
             (Pad::PlayStation, Glyph::Start) => word("Options"),
             (_, Glyph::Start) => word("Menu"),
             (pad, g) => {
-                self.p.circle_filled(c, 16.0, DIM);
+                self.p.circle_filled(c, 16.0, dim());
                 if pad == Pad::PlayStation {
-                    let s = Stroke::new(3.0, BG);
+                    let s = Stroke::new(3.0, paper());
                     let l = |a: Vec2, b: Vec2| self.p.line_segment([c + a, c + b], s);
                     match g {
                         Glyph::A => {
@@ -567,7 +602,7 @@ impl Ui {
                         Glyph::X => "X",
                         _ => "Y",
                     };
-                    self.text(c - vec2(0.0, 11.5), 0.5, s, 19.0, Heavy, BG);
+                    self.text(c - vec2(0.0, 11.5), 0.5, s, 19.0, Heavy, paper());
                 }
                 16.0
             }
@@ -577,7 +612,7 @@ impl Ui {
     pub fn hints(&self, items: &[(Glyph, &str)]) {
         let mut widths = vec![];
         for (_, s) in items {
-            widths.push(self.layout(s, 22.0, Regular, DIM, 600.0, 1).size().x);
+            widths.push(self.layout(s, 22.0, Regular, dim(), 600.0, 1).size().x);
         }
         let glyph_w = |g: Glyph| match (self.pad, g) {
             (Pad::Keyboard, Glyph::X | Glyph::Y) => 38.0,
@@ -591,7 +626,7 @@ impl Ui {
         for ((g, s), w) in items.iter().zip(widths) {
             self.glyph(*g, pos2(x + 16.0, y));
             x += glyph_w(*g);
-            self.text(pos2(x + 4.0, y - 13.0), 0.0, s, 22.0, Regular, DIM);
+            self.text(pos2(x + 4.0, y - 13.0), 0.0, s, 22.0, Regular, dim());
             x += w + 34.0;
         }
     }
@@ -600,7 +635,7 @@ impl Ui {
         self.moving = true;
         let a = (self.now * 5.0) as f32;
         let pts = (0..=24).map(|i| a + i as f32 / 24.0 * 4.6).map(|t| c + vec2(t.cos(), t.sin()) * r).collect();
-        self.line(pts, r * 0.16, WHITE);
+        self.line(pts, r * 0.16, ink());
     }
     pub fn clip(&mut self, r: Rect, f: impl FnOnce(&mut Self)) {
         let outer = self.p.clone();

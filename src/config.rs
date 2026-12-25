@@ -14,6 +14,11 @@ pub struct Config {
     /// "" = the file's default, "no" = off, else a language.
     pub sub_lang: String,
     pub sub_scale: f32,
+    /// mpv's name for the sound output, or "auto".
+    pub audio_device: String,
+    /// Mix surround down to two speakers.
+    pub stereo: bool,
+    pub light: bool,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -25,11 +30,14 @@ impl Default for Config {
             audio_lang: String::new(),
             sub_lang: String::new(),
             sub_scale: 1.0,
+            audio_device: "auto".into(),
+            stereo: false,
+            light: false,
         }
     }
 }
 
-fn path() -> PathBuf {
+pub fn dir() -> PathBuf {
     let base = if cfg!(windows) {
         std::env::var_os("APPDATA").map(PathBuf::from)
     } else {
@@ -37,10 +45,16 @@ fn path() -> PathBuf {
             .map(PathBuf::from)
             .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".config")))
     };
-    base.unwrap_or_else(|| ".".into()).join("couchfin").join("config.json")
+    base.unwrap_or_else(|| ".".into()).join("couchfin")
+}
+fn path() -> PathBuf {
+    dir().join("config.json")
 }
 
 impl Config {
+    pub fn channels(&self) -> &'static str {
+        if self.stereo { "stereo" } else { "auto-safe" }
+    }
     pub fn load() -> Self {
         let mut c: Config =
             std::fs::read(path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();

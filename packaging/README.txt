@@ -23,8 +23,19 @@ CONTROLS
     Menu         play/pause               Tab or Space
   F11 leaves or enters full screen. Ctrl+Q quits.
 
+SOUND
+  Settings > Sound output picks the speakers and plays a test sound. The same
+  list is in the player under Y. Details of the last film's sound are written to
+  sound.txt in the settings folder.
+
+SKIP INTRO
+  Appears when the server marks intros (Jellyfin's Intro Skipper plugin does) or
+  when the file has a chapter named Intro, Opening or similar.
+
 OPTIONS
   couchfin --windowed --server http://192.168.1.20:8096
+  --log writes the video engine's full log to player.log in the settings folder.
+  It contains your sign-in token, so don't share it.
 
 Settings are in %APPDATA%\couchfin or ~/.config/couchfin.
 The video engine is mpv (https://mpv.io), GPL v2 or later. The font is Inter (OFL).

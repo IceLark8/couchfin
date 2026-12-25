@@ -67,14 +67,14 @@ enum Tab {
     Home,
     Movies,
     Shows,
-    Account,
+    Settings,
 }
 const TABS: [(Tab, &str); 5] = [
     (Tab::Search, "Search"),
     (Tab::Home, "Home"),
     (Tab::Movies, "Movies"),
     (Tab::Shows, "Shows"),
-    (Tab::Account, "Account"),
+    (Tab::Settings, "Settings"),
 ];
 const SORTS: [(&str, &str); 4] = [
     ("SortName", "A to Z"),
@@ -138,7 +138,12 @@ struct Browse {
     movies: Grid,
     shows: Grid,
     search: Search,
-    account: usize,
+    set_at: usize,
+    /// Outputs, once asked for, and the row picked while the list is open.
+    outputs: Load<Vec<(String, String)>>,
+    picking: Option<usize>,
+    testing: Option<Load<String>>,
+    heard: Option<Result<String, String>>,
 }
 
 // ---- details ----
@@ -364,7 +369,11 @@ impl App {
                     in_results: false,
                     at: 0,
                 },
-                account: 0,
+                set_at: 0,
+                outputs: Load::start(crate::mpv::list_audio_devices),
+                picking: None,
+                testing: None,
+                heard: None,
             }),
             details: vec![],
         };
@@ -582,6 +591,20 @@ impl App {
             Screen::Main { browse: b, details } => {
                 let Some(api) = &self.api else { return };
                 b.rows.poll();
+                if b.outputs.poll() || b.picking == Some(usize::MAX) {
+                    if let Some(l) = b.outputs.ok().filter(|_| b.picking.is_some()) {
+                        b.picking = Some(l.iter().position(|d| d.0 == self.cfg.audio_device).unwrap_or(0));
+                    } else if b.outputs.err().is_some() {
+                        b.picking = None;
+                    }
+                }
+                if b.testing.as_mut().is_some_and(|t| t.poll()) {
+                    let t = b.testing.take().unwrap();
+                    b.heard = match (t.ok(), t.err()) {
+                        (Some(s), _) => Some(Ok(s.clone())),
+                        (_, e) => Some(Err(e.unwrap_or("").to_string())),
+                    };
+                }
                 if b.fresh.as_mut().is_some_and(|f| f.poll()) {
                     let f = b.fresh.take().unwrap();
                     if f.ok().is_some() {
@@ -766,11 +789,12 @@ impl App {
         if let Some(d) = details.last_mut() {
             return details_key(d, &mapped, api, &mut self.saving);
         }
-        browse_key(browse, &mapped, self.clock)
+        browse_key(browse, &mapped, self.clock, &mut self.cfg)
     }
 
     // ---- drawing ----
     pub fn draw(&mut self, ui: &mut Ui) {
+        set_light(self.cfg.light && self.player.is_none());
         if std::mem::take(&mut self.new_server) {
             ui.reset_images();
             ui.api = self.api.clone();
@@ -794,10 +818,10 @@ impl App {
         if self.asking_quit {
             ui.fill(rect(0.0, 0.0, ui.w, ui.h), 0.0, Color32::from_black_alpha(190));
             let c = pos2(ui.w / 2.0, ui.h / 2.0);
-            ui.fill(egui::Rect::from_center_size(c, vec2(720.0, 250.0)), 18.0, PANEL);
-            ui.text(c - vec2(0.0, 75.0), 0.5, "Exit Couchfin?", 44.0, Heavy, WHITE);
+            ui.fill(egui::Rect::from_center_size(c, vec2(720.0, 250.0)), 18.0, panel());
+            ui.text(c - vec2(0.0, 75.0), 0.5, "Exit Couchfin?", 44.0, Heavy, ink());
             ui.button(c + vec2(-176.0, 20.0), None, "Exit", 1.0);
-            ui.text(c + vec2(110.0, 37.0), 0.5, "Press B to stay", 26.0, Regular, DIM);
+            ui.text(c + vec2(110.0, 37.0), 0.5, "Press B to stay", 26.0, Regular, dim());
         }
         if let Some((t, _)) = &self.toast {
             let g = ui.layout(t, 26.0, Semi, WHITE, 1200.0, 2);
@@ -808,7 +832,7 @@ impl App {
     }
 }
 
-fn browse_key(b: &mut Browse, i: &In, clock: f64) -> Option<Go> {
+fn browse_key(b: &mut Browse, i: &In, clock: f64, cfg: &mut Config) -> Option<Go> {
     let tab_at = TABS.iter().position(|t| t.0 == b.tab).unwrap();
     let turn = |b: &mut Browse, by: i32| {
         let n = (tab_at as i32 + by).clamp(0, TABS.len() as i32 - 1) as usize;
@@ -914,16 +938,66 @@ fn browse_key(b: &mut Browse, i: &In, clock: f64) -> Option<Go> {
                 _ => {}
             }
         }
-        Tab::Account => match i {
-            In::Key(Key::Up, _) if b.account == 0 => b.in_nav = true,
-            In::Key(Key::Up, _) => b.account -= 1,
-            In::Key(Key::Down, _) => b.account = (b.account + 1).min(2),
-            In::Key(Key::B, _) => b.in_nav = true,
-            In::Key(Key::A, _) => return [Go::SignOut, Go::Server, Go::Quit].into_iter().nth(b.account),
-            _ => {}
-        },
+        Tab::Settings => return settings_key(b, i, cfg),
     }
     None
+}
+
+const SETTINGS: usize = 7;
+fn settings_key(b: &mut Browse, i: &In, cfg: &mut Config) -> Option<Go> {
+    let In::Key(k, _) = i else { return None };
+    if let Some(at) = &mut b.picking {
+        let list = b.outputs.ok().map_or(&[][..], |v| v);
+        match k {
+            Key::Up => *at = at.saturating_sub(1),
+            Key::Down => *at = (*at + 1).min(list.len().saturating_sub(1)),
+            Key::B => b.picking = None,
+            Key::A => {
+                if let Some((name, _)) = list.get(*at) {
+                    cfg.audio_device = name.clone();
+                    cfg.save();
+                    test_sound(b, cfg);
+                }
+                b.picking = None;
+            }
+            _ => {}
+        }
+        return None;
+    }
+    match k {
+        Key::Up if b.set_at == 0 => b.in_nav = true,
+        Key::Up => b.set_at -= 1,
+        Key::Down => b.set_at = (b.set_at + 1).min(SETTINGS - 1),
+        Key::B => b.in_nav = true,
+        Key::A | Key::Left | Key::Right if matches!(b.set_at, 1 | 3) => {
+            if b.set_at == 1 {
+                cfg.stereo = !cfg.stereo;
+            } else {
+                cfg.light = !cfg.light;
+            }
+            cfg.save();
+        }
+        Key::A => match b.set_at {
+            0 => {
+                // Ask again each time, because TVs and headsets come and go.
+                b.outputs = Load::start(crate::mpv::list_audio_devices);
+                b.picking = Some(usize::MAX);
+            }
+            2 => test_sound(b, cfg),
+            4 => return Some(Go::SignOut),
+            5 => return Some(Go::Server),
+            _ => return Some(Go::Quit),
+        },
+        _ => {}
+    }
+    None
+}
+fn test_sound(b: &mut Browse, cfg: &Config) {
+    if b.testing.is_none() {
+        let (d, s) = (cfg.audio_device.clone(), cfg.stereo);
+        b.heard = None;
+        b.testing = Some(Load::start(move || crate::mpv::test_sound(&d, s)));
+    }
 }
 
 const COLS: usize = 7;
@@ -1017,19 +1091,19 @@ fn set_season(d: &mut Details, to: usize, api: &Api) {
 // ---------------------------------------------------------------- drawing
 
 fn wordmark(ui: &Ui, at: egui::Pos2, size: f32) {
-    let w = ui.text(at, 0.0, "couch", size, Heavy, WHITE);
+    let w = ui.text(at, 0.0, "couch", size, Heavy, ink());
     ui.text(at + vec2(w, 0.0), 0.0, "fin", size, Heavy, ACCENT);
 }
 fn list_row(ui: &mut Ui, k: &str, i: usize, at: usize, x: f32, y: f32, w: f32, main: &str, sub: &str) {
     let t = ui.ease((k, i), (i == at) as u8 as f32, 22.0);
     let r = rect(x, y, w, 82.0);
-    ui.fill(r.expand(t * 3.0), 12.0, Color32::from_white_alpha(24).lerp_to_gamma(WHITE, t));
-    ui.text_max(pos2(x + 30.0, y + 23.0), 0.0, main, 29.0, Semi, WHITE.lerp_to_gamma(BG, t), w * 0.6);
-    ui.text_max(pos2(r.right() - 30.0, y + 27.0), 1.0, sub, 22.0, Regular, DIM.lerp_to_gamma(PANEL, t), w * 0.36);
+    ui.fill(r.expand(t * 3.0), 12.0, tint(24).lerp_to_gamma(ink(), t));
+    ui.text_max(pos2(x + 30.0, y + 23.0), 0.0, main, 29.0, Semi, ink().lerp_to_gamma(paper(), t), w * 0.6);
+    ui.text_max(pos2(r.right() - 30.0, y + 27.0), 1.0, sub, 22.0, Regular, dim().lerp_to_gamma(panel(), t), w * 0.36);
 }
 
 fn draw_connect(ui: &mut Ui, c: &Connect, first: bool) {
-    ui.fill(rect(0.0, 0.0, ui.w, ui.h), 0.0, BG);
+    ui.fill(rect(0.0, 0.0, ui.w, ui.h), 0.0, paper());
     wordmark(ui, pos2(MARGIN, 60.0), 40.0);
     if first {
         ui.spinner(pos2(ui.w / 2.0, ui.h / 2.0), 34.0);
@@ -1037,11 +1111,11 @@ fn draw_connect(ui: &mut Ui, c: &Connect, first: bool) {
     }
     let x = ui.w / 2.0 - 520.0;
     if let Some(o) = &c.osk {
-        ui.text(pos2(x, 220.0), 0.0, "Server address", 50.0, Heavy, WHITE);
-        ui.text(pos2(x, 290.0), 0.0, "The same address you open Jellyfin with in a browser", 26.0, Regular, DIM);
+        ui.text(pos2(x, 220.0), 0.0, "Server address", 50.0, Heavy, ink());
+        ui.text(pos2(x, 290.0), 0.0, "The same address you open Jellyfin with in a browser", 26.0, Regular, dim());
         o.draw(ui, x, 350.0, 1040.0, true, "192.168.1.20:8096");
     } else {
-        ui.text(pos2(x, 220.0), 0.0, "Choose your Jellyfin server", 50.0, Heavy, WHITE);
+        ui.text(pos2(x, 220.0), 0.0, "Choose your Jellyfin server", 50.0, Heavy, ink());
         let found = c.found.ok().cloned().unwrap_or_default();
         let sub = if c.found.pending() {
             "Looking on your network…"
@@ -1050,7 +1124,7 @@ fn draw_connect(ui: &mut Ui, c: &Connect, first: bool) {
         } else {
             "Found on your network"
         };
-        ui.text(pos2(x, 290.0), 0.0, sub, 26.0, Regular, DIM);
+        ui.text(pos2(x, 290.0), 0.0, sub, 26.0, Regular, dim());
         let mut rows: Vec<(String, String)> = found.iter().map(|f| (f.name.clone(), f.address.clone())).collect();
         rows.push(("Enter an address".into(), String::new()));
         rows.push(("Search again".into(), String::new()));
@@ -1072,7 +1146,7 @@ fn draw_connect(ui: &mut Ui, c: &Connect, first: bool) {
 }
 
 fn draw_sign_in(ui: &mut Ui, s: &SignIn, base: &str) {
-    ui.fill(rect(0.0, 0.0, ui.w, ui.h), 0.0, BG);
+    ui.fill(rect(0.0, 0.0, ui.w, ui.h), 0.0, paper());
     wordmark(ui, pos2(MARGIN, 60.0), 40.0);
     if let Some((ask, o)) = &s.osk {
         let x = ui.w / 2.0 - 520.0;
@@ -1080,7 +1154,7 @@ fn draw_sign_in(ui: &mut Ui, s: &SignIn, base: &str) {
             Ask::Name => ("What's your user name?".to_string(), "User name"),
             Ask::Password => (format!("Password for {}", s.name), "Leave empty if there is none"),
         };
-        ui.text_max(pos2(x, 220.0), 0.0, &t, 50.0, Heavy, WHITE, 1040.0);
+        ui.text_max(pos2(x, 220.0), 0.0, &t, 50.0, Heavy, ink(), 1040.0);
         o.draw(ui, x, 330.0, 1040.0, true, p);
         if s.login.is_some() {
             ui.spinner(pos2(x + 1010.0, 250.0), 24.0);
@@ -1093,8 +1167,8 @@ fn draw_sign_in(ui: &mut Ui, s: &SignIn, base: &str) {
         return;
     }
     let mid = ui.w / 2.0;
-    ui.text(pos2(MARGIN, 220.0), 0.0, "Sign in", 60.0, Heavy, WHITE);
-    ui.text_max(pos2(MARGIN, 300.0), 0.0, base, 26.0, Regular, FAINT, mid - 200.0);
+    ui.text(pos2(MARGIN, 220.0), 0.0, "Sign in", 60.0, Heavy, ink());
+    ui.text_max(pos2(MARGIN, 300.0), 0.0, base, 26.0, Regular, faint(), mid - 200.0);
     let users = s.users.ok().cloned().unwrap_or_default();
     let mut rows: Vec<String> = users.iter().map(|u| u.name.clone()).collect();
     rows.push("Type user name and password".into());
@@ -1105,9 +1179,9 @@ fn draw_sign_in(ui: &mut Ui, s: &SignIn, base: &str) {
         list_row(ui, "usr", i, s.at, MARGIN, 380.0 + (i - first) as f32 * 98.0, mid - MARGIN - 90.0, r, "");
     }
     let card = rect(mid + 30.0, 220.0, ui.w - MARGIN - mid - 30.0, 560.0);
-    ui.fill(card, 20.0, PANEL);
+    ui.fill(card, 20.0, panel());
     let x = card.left() + 56.0;
-    ui.text(pos2(x, card.top() + 50.0), 0.0, "Or use your phone", 38.0, Heavy, WHITE);
+    ui.text(pos2(x, card.top() + 50.0), 0.0, "Or use your phone", 38.0, Heavy, ink());
     match (s.quick.ok(), s.quick.err()) {
         (Some(q), _) => {
             ui.para(
@@ -1115,19 +1189,19 @@ fn draw_sign_in(ui: &mut Ui, s: &SignIn, base: &str) {
                 "Where you're already signed in to Jellyfin, open your profile, choose Quick Connect and enter this code.",
                 26.0,
                 Regular,
-                DIM,
+                dim(),
                 card.width() - 112.0,
                 4,
             );
             let mut dx = x;
             for ch in q.code.chars() {
-                ui.fill(rect(dx, card.top() + 290.0, 96.0, 130.0), 12.0, Color32::from_white_alpha(22));
-                ui.text(pos2(dx + 48.0, card.top() + 312.0), 0.5, &ch.to_string(), 72.0, Heavy, WHITE);
+                ui.fill(rect(dx, card.top() + 290.0, 96.0, 130.0), 12.0, tint(22));
+                ui.text(pos2(dx + 48.0, card.top() + 312.0), 0.5, &ch.to_string(), 72.0, Heavy, ink());
                 dx += 110.0;
             }
-            ui.text(pos2(x, card.top() + 468.0), 0.0, "You'll be signed in here automatically.", 24.0, Regular, FAINT);
+            ui.text(pos2(x, card.top() + 468.0), 0.0, "You'll be signed in here automatically.", 24.0, Regular, faint());
         }
-        (_, Some(e)) => _ = ui.para(pos2(x, card.top() + 120.0), e, 26.0, Regular, DIM, card.width() - 112.0, 3),
+        (_, Some(e)) => _ = ui.para(pos2(x, card.top() + 120.0), e, 26.0, Regular, dim(), card.width() - 112.0, 3),
         _ => ui.spinner(pos2(x + 24.0, card.top() + 160.0), 22.0),
     }
     ui.hints(&[(Glyph::A, "Choose"), (Glyph::B, "Back")]);
@@ -1139,28 +1213,28 @@ fn meta_line(ui: &Ui, i: &Item, at: egui::Pos2) {
         x += ui.text(pos2(x, at.y), 0.0, &s, 26.0, Semi, c) + 24.0;
     };
     if let Some(r) = i.community_rating {
-        put(format!("★ {r:.1}"), Color32::from_rgb(245, 200, 90));
+        put(format!("★ {r:.1}"), if is_light() { Color32::from_rgb(150, 100, 0) } else { Color32::from_rgb(245, 200, 90) });
     }
     if let Some(y) = i.production_year {
-        put(y.to_string(), WHITE);
+        put(y.to_string(), ink());
     }
     if i.is_series() {
         if let Some(n) = i.child_count.filter(|n| *n > 0) {
-            put(format!("{n} season{}", if n == 1 { "" } else { "s" }), WHITE);
+            put(format!("{n} season{}", if n == 1 { "" } else { "s" }), ink());
         }
     } else if i.duration() > 59.0 {
-        put(minutes(i.duration()), WHITE);
+        put(minutes(i.duration()), ink());
     }
     if let Some(r) = i.official_rating.as_ref().filter(|r| !r.is_empty()) {
-        let g = ui.layout(r, 21.0, Semi, DIM, 200.0, 1);
+        let g = ui.layout(r, 21.0, Semi, dim(), 200.0, 1);
         let b = rect(x, at.y, g.size().x + 20.0, 32.0);
-        ui.p.rect_stroke(b, 5.0, egui::Stroke::new(2.0, FAINT), egui::StrokeKind::Inside);
-        ui.p.galley(pos2(x + 10.0, at.y + 4.0), g, DIM);
+        ui.p.rect_stroke(b, 5.0, egui::Stroke::new(2.0, faint()), egui::StrokeKind::Inside);
+        ui.p.galley(pos2(x + 10.0, at.y + 4.0), g, dim());
         x = b.right() + 24.0;
     }
     if !i.genres.is_empty() {
         let g = i.genres.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
-        ui.text_max(pos2(x, at.y), 0.0, &g, 26.0, Regular, DIM, 500.0);
+        ui.text_max(pos2(x, at.y), 0.0, &g, 26.0, Regular, dim(), 500.0);
     }
 }
 
@@ -1170,16 +1244,16 @@ fn hero(ui: &mut Ui, api: &Api, i: &Item, y: f32) {
     let logo = api.logo(i, 800);
     let mut ty = y + 120.0;
     if !ui.logo(pos2(MARGIN, y + 130.0), vec2(620.0, 150.0), logo.as_deref()) {
-        let g = ui.layout(i.headline(), 66.0, Heavy, WHITE, w, 1);
-        ui.p.galley(pos2(MARGIN, y + 120.0 - g.size().y), g, WHITE);
+        let g = ui.layout(i.headline(), 66.0, Heavy, ink(), w, 1);
+        ui.p.galley(pos2(MARGIN, y + 120.0 - g.size().y), g, ink());
     }
     ty += 28.0;
     if i.is_episode() {
-        ui.text_max(pos2(MARGIN, ty), 0.0, &i.episode_label(), 30.0, Semi, WHITE, w);
+        ui.text_max(pos2(MARGIN, ty), 0.0, &i.episode_label(), 30.0, Semi, ink(), w);
         ty += 48.0;
     }
     meta_line(ui, i, pos2(MARGIN, ty));
-    ui.para(pos2(MARGIN, ty + 50.0), i.overview.as_deref().unwrap_or(""), 26.0, Regular, DIM, w, 3);
+    ui.para(pos2(MARGIN, ty + 50.0), i.overview.as_deref().unwrap_or(""), 26.0, Regular, dim(), w, 3);
 }
 
 fn draw_nav(ui: &mut Ui, b: &Browse, cfg: &Config) {
@@ -1187,16 +1261,16 @@ fn draw_nav(ui: &mut Ui, b: &Browse, cfg: &Config) {
     let mut widths = vec![];
     for (t, s) in TABS {
         let extra = if t == Tab::Search { 34.0 } else { 0.0 };
-        widths.push(ui.layout(s, 26.0, Semi, WHITE, 300.0, 1).size().x + 48.0 + extra);
+        widths.push(ui.layout(s, 26.0, Semi, ink(), 300.0, 1).size().x + 48.0 + extra);
     }
     let mut x = ui.w / 2.0 - (widths.iter().sum::<f32>() + 4.0 * 10.0) / 2.0;
     for ((t, s), w) in TABS.into_iter().zip(widths) {
         let sel = ui.ease(("nav", s), (t == b.tab) as u8 as f32, 18.0);
         let foc = ui.ease(("navf", s), (t == b.tab && b.in_nav) as u8 as f32, 18.0);
         let r = rect(x, 38.0, w, 54.0);
-        let base = Color32::from_white_alpha((sel * 46.0) as u8);
-        ui.fill(r, 27.0, base.lerp_to_gamma(WHITE, foc));
-        let fg = DIM.lerp_to_gamma(WHITE, sel).lerp_to_gamma(BG, foc);
+        let base = tint((sel * 46.0) as u8);
+        ui.fill(r, 27.0, base.lerp_to_gamma(ink(), foc));
+        let fg = dim().lerp_to_gamma(ink(), sel).lerp_to_gamma(paper(), foc);
         let mut tx = x + 24.0;
         if t == Tab::Search {
             ui.icon(Icon::Search, pos2(tx + 10.0, 65.0), 26.0, fg);
@@ -1205,14 +1279,14 @@ fn draw_nav(ui: &mut Ui, b: &Browse, cfg: &Config) {
         ui.text(pos2(tx, 49.0), 0.0, s, 26.0, Semi, fg);
         x += w + 10.0;
     }
-    ui.icon(Icon::User, pos2(ui.w - MARGIN - 14.0, 64.0), 32.0, DIM);
-    ui.text_max(pos2(ui.w - MARGIN - 42.0, 50.0), 1.0, &cfg.user.name, 24.0, Semi, DIM, 260.0);
+    ui.icon(Icon::User, pos2(ui.w - MARGIN - 14.0, 64.0), 32.0, dim());
+    ui.text_max(pos2(ui.w - MARGIN - 42.0, 50.0), 1.0, &cfg.user.name, 24.0, Semi, dim(), 260.0);
 }
 
 fn message(ui: &mut Ui, head: &str, sub: &str) {
     let c = pos2(ui.w / 2.0, ui.h / 2.0 - 60.0);
-    ui.text(c, 0.5, head, 42.0, Heavy, WHITE);
-    ui.text(c + vec2(0.0, 66.0), 0.5, sub, 26.0, Regular, DIM);
+    ui.text(c, 0.5, head, 42.0, Heavy, ink());
+    ui.text(c + vec2(0.0, 66.0), 0.5, sub, 26.0, Regular, dim());
 }
 
 fn draw_browse(ui: &mut Ui, b: &mut Browse, api: &Api, cfg: &Config) {
@@ -1224,20 +1298,62 @@ fn draw_browse(ui: &mut Ui, b: &mut Browse, api: &Api, cfg: &Config) {
             draw_grid(ui, g, api, active);
         }
         Tab::Search => draw_search(ui, b, api),
-        Tab::Account => {
-            ui.backdrop(None, 0.0);
-            let x = ui.w / 2.0 - 420.0;
-            ui.text_max(pos2(x, 220.0), 0.0, &cfg.user.name, 56.0, Heavy, WHITE, 840.0);
-            ui.text_max(pos2(x, 296.0), 0.0, &api.base, 26.0, Regular, DIM, 840.0);
-            let at = if b.in_nav { usize::MAX } else { b.account };
-            for (i, s) in ["Sign out", "Use another server", "Exit Couchfin"].into_iter().enumerate() {
-                list_row(ui, "acc", i, at, x, 380.0 + i as f32 * 98.0, 840.0, s, "");
-            }
-            let v = format!("Couchfin {}", env!("CARGO_PKG_VERSION"));
-            ui.text(pos2(x, 700.0), 0.0, &v, 22.0, Regular, FAINT);
-        }
+        Tab::Settings => draw_settings(ui, b, api, cfg),
     }
     draw_nav(ui, b, cfg);
+}
+
+fn draw_settings(ui: &mut Ui, b: &mut Browse, api: &Api, cfg: &Config) {
+    ui.backdrop(None, 0.0);
+    let (w, x) = (1100.0, ui.w / 2.0 - 550.0);
+    if let Some(at) = b.picking {
+        ui.text(pos2(x, 140.0), 0.0, "Sound output", 46.0, Heavy, ink());
+        ui.text(pos2(x, 200.0), 0.0, "Choosing one plays a short test sound", 25.0, Regular, dim());
+        match b.outputs.ok() {
+            Some(l) if at != usize::MAX => {
+                let first = at.saturating_sub(5);
+                for (i, (n, d)) in l.iter().enumerate().skip(first).take(7) {
+                    let now = if *n == cfg.audio_device { "In use" } else { "" };
+                    let sub = if n == "auto" { "Follows the system" } else { now };
+                    list_row(ui, "out", i, at, x, 270.0 + (i - first) as f32 * 94.0, w, d, if now.is_empty() { sub } else { now });
+                }
+            }
+            _ => ui.spinner(pos2(ui.w / 2.0, 420.0), 30.0),
+        }
+        ui.hints(&[(Glyph::A, "Choose"), (Glyph::B, "Back")]);
+        return;
+    }
+    let out = if cfg.audio_device == "auto" {
+        "Automatic"
+    } else {
+        let known = b.outputs.ok().and_then(|l| l.iter().find(|d| d.0 == cfg.audio_device));
+        known.map_or(if b.outputs.pending() { "" } else { "Not connected" }, |d| d.1.as_str())
+    };
+    let at = if b.in_nav { usize::MAX } else { b.set_at };
+    let test = if b.testing.is_some() { "Playing…" } else { "" };
+    let rows = [
+        ("Sound output", out),
+        ("Speakers", if cfg.stereo { "Stereo" } else { "Automatic, surround if available" }),
+        ("Play test sound", test),
+        ("Theme", if cfg.light { "Light" } else { "Dark" }),
+        ("Sign out", cfg.user.name.as_str()),
+        ("Use another server", api.base.as_str()),
+        ("Exit Couchfin", ""),
+    ];
+    ui.text(pos2(x, 132.0), 0.0, "Settings", 46.0, Heavy, ink());
+    for (i, (a, s)) in rows.into_iter().enumerate() {
+        // A gap sets the account rows apart from the preferences.
+        let y = 212.0 + i as f32 * 92.0 + if i > 3 { 26.0 } else { 0.0 };
+        list_row(ui, "set", i, at, x, y, w, a, s);
+    }
+    let v = format!("Couchfin {}", env!("CARGO_PKG_VERSION"));
+    ui.text(pos2(x, 900.0), 0.0, &v, 22.0, Regular, faint());
+    match &b.heard {
+        Some(Ok(s)) => _ = ui.text(pos2(x + w, 898.0), 1.0, s, 25.0, Semi, ink()),
+        Some(Err(s)) => _ = ui.text(pos2(x + w, 898.0), 1.0, s, 25.0, Semi, ACCENT),
+        None => {}
+    }
+    ui.hints(&[(Glyph::A, "Change"), (Glyph::B, "Back")]);
 }
 
 fn draw_home(ui: &mut Ui, b: &mut Browse, api: &Api) {
@@ -1273,7 +1389,7 @@ fn draw_home(ui: &mut Ui, b: &mut Browse, api: &Api) {
         let active = r == row && !b.in_nav;
         let col = b.cols[r].min(items.len() - 1);
         ui.with_alpha(a, |ui| {
-            ui.text(pos2(MARGIN, y), 0.0, title, 30.0, Heavy, if r == row { WHITE } else { DIM });
+            ui.text(pos2(MARGIN, y), 0.0, title, 30.0, Heavy, if r == row { ink() } else { dim() });
             draw_cards(ui, api, items, ("home", title.as_str()), col, active, y + 54.0);
         });
     }
@@ -1322,7 +1438,7 @@ fn poster_card(ui: &mut Ui, api: &Api, it: &Item, r: egui::Rect, t: f32) {
     let url = api.poster(it, ui.px(r.width()));
     let there = ui.image(r, url.as_deref(), 10.0, 1.0);
     if !there && url.is_none() {
-        ui.para(r.min + vec2(18.0, 24.0), &it.name, 26.0, Semi, DIM, r.width() - 36.0, 5);
+        ui.para(r.min + vec2(18.0, 24.0), &it.name, 26.0, Semi, dim(), r.width() - 36.0, 5);
     }
     if it.user_data.played {
         let c = pos2(r.right() - 26.0, r.top() + 26.0);
@@ -1354,7 +1470,7 @@ fn draw_posters(ui: &mut Ui, api: &Api, k: &str, items: &[Item], at: usize, acti
             let r = rect(x + (i % cols) as f32 * (cw + gap), y, cw, ch);
             let t = ui.ease(("poster", k, i), (active && i == at) as u8 as f32, 18.0);
             poster_card(ui, api, it, r, t);
-            let c = DIM.lerp_to_gamma(WHITE, t);
+            let c = dim().lerp_to_gamma(ink(), t);
             ui.text_max(pos2(r.left(), r.bottom() + 16.0), 0.0, it.headline(), 23.0, Semi, c, cw);
         }
     });
@@ -1363,11 +1479,11 @@ fn draw_posters(ui: &mut Ui, api: &Api, k: &str, items: &[Item], at: usize, acti
 fn draw_grid(ui: &mut Ui, g: &mut Grid, api: &Api, active: bool) {
     ui.backdrop(None, 0.0);
     let head = if g.kind == "Movie" { "Movies" } else { "Shows" };
-    let w = ui.text(pos2(MARGIN, 132.0), 0.0, head, 46.0, Heavy, WHITE);
+    let w = ui.text(pos2(MARGIN, 132.0), 0.0, head, 46.0, Heavy, ink());
     if let Some(t) = g.total {
-        ui.text(pos2(MARGIN + w + 20.0, 152.0), 0.0, &t.to_string(), 26.0, Regular, FAINT);
+        ui.text(pos2(MARGIN + w + 20.0, 152.0), 0.0, &t.to_string(), 26.0, Regular, faint());
     }
-    ui.text(pos2(ui.w - MARGIN, 148.0), 1.0, &format!("Sorted by: {}", SORTS[g.sort].1), 25.0, Regular, DIM);
+    ui.text(pos2(ui.w - MARGIN, 148.0), 1.0, &format!("Sorted by: {}", SORTS[g.sort].1), 25.0, Regular, dim());
     if g.items.is_empty() {
         match (&g.error, g.total) {
             (Some(e), _) => {
@@ -1381,7 +1497,7 @@ fn draw_grid(ui: &mut Ui, g: &mut Grid, api: &Api, active: bool) {
     }
     let w = ui.w - MARGIN * 2.0;
     draw_posters(ui, api, g.kind, &g.items, g.at, active, MARGIN, 220.0, w, COLS);
-    ui.grad_v(rect(0.0, ui.h - 110.0, ui.w, 110.0), Color32::TRANSPARENT, BG);
+    ui.grad_v(rect(0.0, ui.h - 110.0, ui.w, 110.0), Color32::TRANSPARENT, paper());
     ui.hints(&[(Glyph::A, "Open"), (Glyph::X, "Change sorting"), (Glyph::Shoulders, "Switch tab")]);
 }
 
@@ -1400,10 +1516,10 @@ fn draw_search(ui: &mut Ui, b: &mut Browse, api: &Api) {
         } else {
             "No titles match that"
         };
-        ui.text(pos2(x + w / 2.0, 420.0), 0.5, m, 28.0, Regular, FAINT);
+        ui.text(pos2(x + w / 2.0, 420.0), 0.5, m, 28.0, Regular, faint());
     } else {
         draw_posters(ui, api, "found", &s.items, s.at, s.in_results && !b.in_nav, x, 190.0, w, FOUND_COLS);
-        ui.grad_v(rect(x - 20.0, ui.h - 110.0, ui.w - x + 20.0, 110.0), Color32::TRANSPARENT, BG);
+        ui.grad_v(rect(x - 20.0, ui.h - 110.0, ui.w - x + 20.0, 110.0), Color32::TRANSPARENT, paper());
     }
     if s.in_results {
         ui.hints(&[(Glyph::A, "Open"), (Glyph::B, "Keyboard")]);
@@ -1435,7 +1551,7 @@ fn draw_details(ui: &mut Ui, d: &mut Details, api: &Api) {
     if !i.people.is_empty() && !series {
         let names: Vec<_> = i.people.iter().filter(|p| p.kind == "Actor").take(4).map(|p| p.name.as_str()).collect();
         if !names.is_empty() {
-            ui.text_max(pos2(MARGIN, y(500.0)), 0.0, &format!("Starring {}", names.join(", ")), 23.0, Regular, FAINT, 860.0);
+            ui.text_max(pos2(MARGIN, y(500.0)), 0.0, &format!("Starring {}", names.join(", ")), 23.0, Regular, faint(), 860.0);
         }
     }
     let mut x = MARGIN;
@@ -1448,11 +1564,11 @@ fn draw_details(ui: &mut Ui, d: &mut Details, api: &Api) {
     if !series && i.progress() > 0.0 {
         ui.bar(rect(MARGIN, y(y_buttons + 92.0), 420.0, 6.0), i.progress());
         let left = format!("{} left", minutes(i.duration() - i.position()));
-        ui.text(pos2(MARGIN + 440.0, y(y_buttons + 81.0)), 0.0, &left, 22.0, Regular, DIM);
+        ui.text(pos2(MARGIN + 440.0, y(y_buttons + 81.0)), 0.0, &left, 22.0, Regular, dim());
     }
     if zones.contains(&Zone::Seasons) {
         let list = d.seasons.as_ref().and_then(|s| s.ok()).cloned().unwrap_or_default();
-        let widths: Vec<f32> = list.iter().map(|s| ui.layout(&s.name, 27.0, Semi, WHITE, 400.0, 1).size().x + 44.0).collect();
+        let widths: Vec<f32> = list.iter().map(|s| ui.layout(&s.name, 27.0, Semi, ink(), 400.0, 1).size().x + 44.0).collect();
         let before: f32 = widths[..d.season].iter().map(|w| w + 10.0).sum();
         let shift = ui.ease("season-scroll", (before + widths[d.season] - (ui.w - MARGIN * 2.0)).max(0.0), 13.0);
         let mut x = MARGIN - shift;
@@ -1460,8 +1576,8 @@ fn draw_details(ui: &mut Ui, d: &mut Details, api: &Api) {
             let sel = n == d.season;
             let f = ui.ease(("seas", n), (sel && zone == Zone::Seasons) as u8 as f32, 20.0);
             let r = rect(x, y(y_seasons), widths[n], 56.0);
-            ui.fill(r, 28.0, Color32::from_white_alpha(if sel { 46 } else { 0 }).lerp_to_gamma(WHITE, f));
-            let fg = if sel { WHITE } else { DIM }.lerp_to_gamma(BG, f);
+            ui.fill(r, 28.0, tint(if sel { 46 } else { 0 }).lerp_to_gamma(ink(), f));
+            let fg = if sel { ink() } else { dim() }.lerp_to_gamma(paper(), f);
             ui.text(pos2(x + 22.0, y(y_seasons) + 12.0), 0.0, &s.name, 27.0, Semi, fg);
             x += widths[n] + 10.0;
         }
@@ -1471,17 +1587,17 @@ fn draw_details(ui: &mut Ui, d: &mut Details, api: &Api) {
             Some((Some(list), _)) if !list.is_empty() => {
                 episode_row(ui, api, list, d.ep, zone == Zone::Episodes, y(y_eps), None);
             }
-            Some((_, Some(e))) => _ = ui.text(pos2(MARGIN, y(y_eps)), 0.0, e, 26.0, Regular, DIM),
-            Some((Some(_), _)) => _ = ui.text(pos2(MARGIN, y(y_eps)), 0.0, "No episodes yet", 26.0, Regular, DIM),
+            Some((_, Some(e))) => _ = ui.text(pos2(MARGIN, y(y_eps)), 0.0, e, 26.0, Regular, dim()),
+            Some((Some(_), _)) => _ = ui.text(pos2(MARGIN, y(y_eps)), 0.0, "No episodes yet", 26.0, Regular, dim()),
             _ => ui.spinner(pos2(MARGIN + 30.0, y(y_eps) + 80.0), 24.0),
         }
     }
     if let Some(sim) = d.similar.ok().filter(|s| !s.is_empty()) {
-        ui.text(pos2(MARGIN, y(y_sim)), 0.0, "More Like This", 30.0, Heavy, if zone == Zone::Similar { WHITE } else { DIM });
+        ui.text(pos2(MARGIN, y(y_sim)), 0.0, "More Like This", 30.0, Heavy, if zone == Zone::Similar { ink() } else { dim() });
         draw_cards(ui, api, sim, ("sim", i.id.as_str()), d.sim, zone == Zone::Similar, y(y_sim) + 54.0);
     }
     if zone == Zone::Episodes {
-        ui.grad_v(rect(0.0, ui.h - 90.0, ui.w, 90.0), Color32::TRANSPARENT, BG);
+        ui.grad_v(rect(0.0, ui.h - 90.0, ui.w, 90.0), Color32::TRANSPARENT, paper());
         let mut h = vec![(Glyph::A, "Play"), (Glyph::X, "Watched on/off")];
         if zones.contains(&Zone::Seasons) {
             h.push((Glyph::Shoulders, "Season"));

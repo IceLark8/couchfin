@@ -1,7 +1,7 @@
 //! On-screen keyboard, Latin and Ukrainian.
 use crate::input::{In, Key};
 use crate::ui::*;
-use egui::{Color32, pos2, vec2};
+use egui::{pos2, vec2};
 
 const LATIN: [&str; 4] = ["1234567890", "qwertyuiop", "asdfghjkl-", "zxcvbnm.:/"];
 const UKR: [&str; 4] = ["1234567890'", "йцукенгшщзх", "фівапролджє", "ячсмитьбюїґ"];
@@ -103,17 +103,17 @@ impl Osk {
     }
     pub fn draw(&self, ui: &mut Ui, x: f32, y: f32, w: f32, active: bool, placeholder: &str) {
         let field = rect(x, y, w, 76.0);
-        ui.fill(field, 10.0, Color32::from_white_alpha(26));
+        ui.fill(field, 10.0, tint(26));
         let shown = if self.secret { "•".repeat(self.text.chars().count()) } else { self.text.clone() };
         let ty = y + 20.0;
         if shown.is_empty() {
-            ui.text(pos2(x + 24.0, ty), 0.0, placeholder, 30.0, Regular, FAINT);
+            ui.text(pos2(x + 24.0, ty), 0.0, placeholder, 30.0, Regular, faint());
         } else {
             // Long addresses scroll so the end being typed stays visible.
-            let tw = ui.layout(&shown, 30.0, Semi, WHITE, f32::INFINITY, 1).size().x;
+            let tw = ui.layout(&shown, 30.0, Semi, ink(), f32::INFINITY, 1).size().x;
             let off = (tw - (w - 60.0)).max(0.0);
             ui.clip(field.shrink2(vec2(20.0, 0.0)), |ui| {
-                ui.text(pos2(x + 24.0 - off, ty), 0.0, &shown, 30.0, Semi, WHITE);
+                ui.text(pos2(x + 24.0 - off, ty), 0.0, &shown, 30.0, Semi, ink());
                 ui.fill(rect(x + 28.0 - off + tw, y + 18.0, 3.0, 40.0), 1.0, ACCENT);
             });
         }
@@ -127,8 +127,8 @@ impl Osk {
                 let t = ui.ease(("osk", self.layout, r, c), on as u8 as f32, 26.0);
                 let k = rect(x + c as f32 * (kw + gap), y + 96.0 + r as f32 * 72.0, kw, 64.0);
                 let lit = r == 4 && c == 0 && self.shift;
-                ui.fill(k.expand(t * 3.0), 9.0, Color32::from_white_alpha(if lit { 90 } else { 26 }).lerp_to_gamma(WHITE, t));
-                let fg = WHITE.lerp_to_gamma(BG, t);
+                ui.fill(k.expand(t * 3.0), 9.0, tint(if lit { 90 } else { 26 }).lerp_to_gamma(ink(), t));
+                let fg = ink().lerp_to_gamma(paper(), t);
                 let (label, size) = if r < 4 {
                     let ch = self.rows()[r].chars().nth(c).unwrap();
                     (if self.shift { ch.to_uppercase().to_string() } else { ch.to_string() }, 30.0)
