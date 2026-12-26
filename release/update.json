@@ -1,0 +1,16 @@
+{
+ "version": "0.4.1",
+ "notes": "Mouse support on Windows and Linux: point, click, scroll and drag the time bar.\nThe film keeps playing when the controller disconnects.",
+ "files": {
+  "linux-x86_64": {
+   "name": "couchfin-0.4.1-linux-x86_64.tar.gz",
+   "size": 22599050,
+   "sha256": "0d22c9b20dc377e1c37f54ea2f71a9aca5ea00e6bfac49f3dd305bf7be322aec"
+  },
+  "windows-x86_64": {
+   "name": "couchfin-0.4.1-windows-x86_64.tar.gz",
+   "size": 57105749,
+   "sha256": "de4fbe54bc6328d9dd97742686631fef7d88ad0d15d3717c984e8c622f9cd899"
+  }
+ }
+}
