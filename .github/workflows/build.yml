@@ -1,0 +1,126 @@
+# Builds the packages of a new version and leaves them in a draft release.
+# Starts when Cargo.toml names a version that is not released yet. The draft
+# becomes public in publish.yml, once its signature is in the repository.
+name: Build a release
+on:
+  push:
+    branches: [main]
+    paths: [Cargo.toml, release/notes.txt, .github/workflows/build.yml]
+  workflow_dispatch:
+permissions: {}
+defaults:
+  run:
+    shell: bash # stops at the first error, also inside pipes
+concurrency: build
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    # What is built here runs other people's build scripts, so this job can't write.
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    env:
+      # The Windows video library, unchanged from release to release. Its origin
+      # is in packaging/licenses/SOURCES.txt.
+      DLL_FROM: v0.4.0
+      DLL_SHA256: cd99c0f06abd0090a4d216f24755aefa2d7cc594b623959dce961dc52333cd46
+      RUST: 1.100.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=$(sed -n 's/^version = "\([0-9]*\.[0-9]*\.[0-9]*\)"$/\1/p' Cargo.toml | head -1)
+          test -n "$v"
+          if gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$v" --silent 2>/dev/null; then
+            echo "Version $v is released already, nothing to build."
+          else
+            echo "version=$v" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Tools
+        if: steps.version.outputs.version
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends build-essential cmake nasm ninja-build patchelf \
+            pkg-config mingw-w64 zip libssl-dev libfribidi-dev libharfbuzz-dev libfontconfig-dev libfreetype-dev \
+            libunibreak-dev libpipewire-0.3-dev libpulse-dev libasound2-dev libva-dev libdrm-dev libgbm-dev \
+            libdisplay-info-dev libegl1-mesa-dev libgl1-mesa-dev libgles2-mesa-dev libx11-dev libxext-dev \
+            libxrandr-dev libxcursor-dev libxi-dev libxss-dev libxpresent-dev libxfixes-dev libwayland-dev \
+            wayland-protocols libxkbcommon-dev libdecor-0-dev libudev-dev libdbus-1-dev
+          pip install --break-system-packages meson==1.13.1
+          rustup toolchain install "$RUST" --profile minimal --target x86_64-pc-windows-gnu
+          rustup default "$RUST"
+      - name: Test
+        if: steps.version.outputs.version
+        run: cargo test --locked
+      - name: Video library for Linux
+        if: steps.version.outputs.version
+        run: packaging/build-libmpv.sh "$RUNNER_TEMP/mpv"
+      - name: Video library for Windows
+        if: steps.version.outputs.version
+        run: |
+          curl -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/download/$DLL_FROM/couchfin-${DLL_FROM#v}-windows-x86_64.tar.gz" |
+            tar xzO "couchfin-${DLL_FROM#v}/libmpv-2.dll" > "$RUNNER_TEMP/libmpv-2.dll"
+          echo "$DLL_SHA256  $RUNNER_TEMP/libmpv-2.dll" | sha256sum -c
+      - name: Couchfin
+        if: steps.version.outputs.version
+        run: |
+          cargo build --locked --release
+          cargo build --locked --release --target x86_64-pc-windows-gnu
+      - name: Packages
+        if: steps.version.outputs.version
+        env:
+          V: ${{ steps.version.outputs.version }}
+        run: |
+          l="$RUNNER_TEMP/linux/couchfin-$V" w="$RUNNER_TEMP/windows/couchfin-$V" out="$RUNNER_TEMP/out"
+          mkdir -p "$out" "${l%/*}" "${w%/*}"
+          packaging/bundle-linux.sh target/release/couchfin "$RUNNER_TEMP/mpv/out/lib/libmpv.so.2" "$l"
+          packaging/bundle-windows.sh target/x86_64-pc-windows-gnu/release/couchfin.exe "$RUNNER_TEMP/libmpv-2.dll" "$w"
+          for d in "$l" "$w"; do
+            os=$(basename "${d%/*}")
+            tar -C "${d%/*}" --owner=0 --group=0 --numeric-owner -czf "$out/couchfin-$V-$os-x86_64.tar.gz" "couchfin-$V"
+          done
+          (cd "${w%/*}" && zip -qr "$out/couchfin-$V-windows-x86_64.zip" "couchfin-$V")
+          cd "$out" && sha256sum -- *
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.version.outputs.version
+        with:
+          name: packages
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+          retention-days: 7
+
+  draft:
+    needs: build
+    if: needs.build.outputs.version
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages
+          path: out
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          V: ${{ needs.build.outputs.version }}
+        run: |
+          # A draft of an earlier try is replaced; a public release never is.
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq ".[] | select(.draft and .tag_name == \"v$V\") | .id" |
+            while read -r id; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$id"; done
+          if gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$V" --silent 2>/dev/null; then
+            echo "v$V became public in the meantime."; exit 1
+          fi
+          gh release create "v$V" --draft --target "$GITHUB_SHA" --title "Couchfin $V" \
+            --notes-file <(cat release/notes.txt release/install.md) out/*

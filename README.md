@@ -33,11 +33,14 @@ Windows from Linux: `cargo build --release --target x86_64-pc-windows-gnu` with 
 
 ## Release
 
-Raise the version in `Cargo.toml`, build both packages, and put `couchfin-VERSION-linux-x86_64.tar.gz` and
-`couchfin-VERSION-windows-x86_64.tar.gz` in one folder, each with one folder inside. Then
-`packaging/sign-release.py KEY.pem NOTES.txt FOLDER` writes `update.json` and its signature. Upload all of it to
-a GitHub release tagged `vVERSION`. The app accepts only updates signed with the key whose public half is in
-`src/update.rs`; forks need their own.
+1. Raise the version in `Cargo.toml` (and `Cargo.lock`), write what is new in `release/notes.txt`, push. GitHub
+   tests and builds that commit (`.github/workflows/build.yml`) and leaves the packages in a draft release.
+2. Download the two `.tar.gz` of the draft into a folder, try them, and sign:
+   `packaging/sign-release.py KEY.pem release/notes.txt FOLDER`. Copy `update.json` and `update.json.sig` from
+   there to `release/` and push. `publish.yml` checks them against the draft and makes it public.
+
+The key is kept off GitHub. The app accepts only updates signed with it; its public half is in `src/update.rs`, and
+forks need their own. After changing a version in `packaging/build-libmpv.sh`, run `packaging/licenses.py`.
 
 ## Licence
 

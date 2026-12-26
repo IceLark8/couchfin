@@ -1,0 +1,35 @@
+# Makes a draft release public after checking its signature. The signature is
+# made with a key that is not on GitHub, so nothing here can release a version
+# that installed copies would accept unless the holder of the key agreed.
+name: Publish a release
+on:
+  push:
+    branches: [main]
+    paths: [release/update.json.sig]
+permissions: {}
+defaults:
+  run:
+    shell: bash # stops at the first error, also inside pipes
+concurrency: publish
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=$(jq -r .version release/update.json)
+          [[ $v =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          mkdir out
+          gh release download "v$v" --pattern "couchfin-*" --dir out
+          packaging/check-release.sh release out
+          gh release upload "v$v" release/update.json release/update.json.sig --clobber
+          gh release edit "v$v" --draft=false --latest

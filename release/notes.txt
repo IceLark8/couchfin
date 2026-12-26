@@ -1,0 +1,2 @@
+Mouse support on Windows and Linux: point, click, scroll and drag the time bar.
+The film keeps playing when the controller disconnects.
